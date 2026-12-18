@@ -9,13 +9,53 @@
 #include <unordered_set>
 
 #include "dsp.h"
+#include "kernel_weight_smoothing.h"
 #define tanh_impl_ std::tanh
 // #define tanh_impl_ fast_tanh_
 
 constexpr const long _INPUT_BUFFER_SAFETY_FACTOR = 32;
 
+namespace
+{
+
+thread_local bool gPrewarmOnResetDefault = true;
+
+class ScopedDSPPrewarmOnReset
+{
+public:
+  ScopedDSPPrewarmOnReset(nam::DSP& dsp, const bool prewarmOnReset)
+  : mDSP(dsp)
+  , mPreviousPrewarmOnReset(dsp.GetPrewarmOnReset())
+  {
+    mDSP.SetPrewarmOnReset(prewarmOnReset);
+  }
+
+  ~ScopedDSPPrewarmOnReset() { mDSP.SetPrewarmOnReset(mPreviousPrewarmOnReset); }
+
+  ScopedDSPPrewarmOnReset(const ScopedDSPPrewarmOnReset&) = delete;
+  ScopedDSPPrewarmOnReset& operator=(const ScopedDSPPrewarmOnReset&) = delete;
+
+private:
+  nam::DSP& mDSP;
+  bool mPreviousPrewarmOnReset;
+};
+
+} // namespace
+
+nam::ScopedPrewarmOnResetDefault::ScopedPrewarmOnResetDefault(const bool prewarmOnReset)
+: mPreviousPrewarmOnReset(gPrewarmOnResetDefault)
+{
+  gPrewarmOnResetDefault = prewarmOnReset;
+}
+
+nam::ScopedPrewarmOnResetDefault::~ScopedPrewarmOnResetDefault()
+{
+  gPrewarmOnResetDefault = mPreviousPrewarmOnReset;
+}
+
 nam::DSP::DSP(const int in_channels, const int out_channels, const double expected_sample_rate)
 : mExpectedSampleRate(expected_sample_rate)
+, mPrewarmOnReset(gPrewarmOnResetDefault)
 , mInChannels(in_channels)
 , mOutChannels(out_channels)
 {
@@ -27,15 +67,20 @@ nam::DSP::DSP(const int in_channels, const int out_channels, const double expect
 
 void nam::DSP::prewarm()
 {
+  prewarm(nullptr);
+}
+
+void nam::DSP::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
   if (mMaxBufferSize == 0)
   {
     SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
   }
-  const int prewarmSamples = GetPrewarmSamples();
-  if (prewarmSamples == 0)
+  int samplesRemaining = std::max(GetPrewarmSamples(), 0);
+  if (samplesRemaining == 0 && constantOutput == nullptr)
     return;
 
-  const size_t bufferSize = std::max(mMaxBufferSize, 1);
+  const int bufferSize = samplesRemaining == 0 ? 1 : std::max(mMaxBufferSize, 1);
   // Allocate buffers for all channels
   std::vector<std::vector<NAM_SAMPLE>> inputBuffers(mInChannels);
   std::vector<std::vector<NAM_SAMPLE>> outputBuffers(mOutChannels);
@@ -44,7 +89,7 @@ void nam::DSP::prewarm()
 
   for (int ch = 0; ch < mInChannels; ch++)
   {
-    inputBuffers[ch].resize(bufferSize, (NAM_SAMPLE)0.0);
+    inputBuffers[ch].resize(bufferSize, constantInput == nullptr ? (NAM_SAMPLE)0.0 : constantInput[ch]);
     inputPtrs[ch] = inputBuffers[ch].data();
   }
   for (int ch = 0; ch < mOutChannels; ch++)
@@ -53,12 +98,15 @@ void nam::DSP::prewarm()
     outputPtrs[ch] = outputBuffers[ch].data();
   }
 
-  int samplesProcessed = 0;
-  while (samplesProcessed < prewarmSamples)
+  do
   {
     this->process(inputPtrs.data(), outputPtrs.data(), bufferSize);
-    samplesProcessed += bufferSize;
-  }
+    samplesRemaining -= bufferSize;
+  } while (samplesRemaining > 0);
+
+  if (constantOutput != nullptr)
+    for (int ch = 0; ch < mOutChannels; ch++)
+      constantOutput[ch] = outputBuffers[ch].back();
 }
 
 void nam::DSP::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames)
@@ -96,7 +144,24 @@ void nam::DSP::Reset(const double sampleRate, const int maxBufferSize)
   mHaveExternalSampleRate = true;
   SetMaxBufferSize(maxBufferSize);
 
-  prewarm();
+  if (GetPrewarmOnReset())
+    prewarm();
+}
+
+void nam::DSP::ResetAndPrewarm(const double sampleRate, const int maxBufferSize)
+{
+  ScopedDSPPrewarmOnReset scoped_prewarm_on_reset(*this, true);
+  Reset(sampleRate, maxBufferSize);
+}
+
+void nam::DSP::SetPrewarmOnReset(const bool prewarmOnReset)
+{
+  mPrewarmOnReset.store(prewarmOnReset, std::memory_order_release);
+}
+
+bool nam::DSP::GetPrewarmOnReset() const
+{
+  return mPrewarmOnReset.load(std::memory_order_acquire);
 }
 
 void nam::DSP::SetLoudness(const double loudness)
@@ -280,6 +345,7 @@ nam::Conv1x1::Conv1x1(const int in_channels, const int out_channels, const bool 
     this->_channels = in_channels;
     this->_depthwise_weight.resize(in_channels);
     this->_depthwise_weight.setZero();
+    this->_ramp_depthwise_weight.setZero(in_channels);
     // Clear the matrix weight (not used)
     this->_weight.resize(0, 0);
   }
@@ -288,6 +354,7 @@ nam::Conv1x1::Conv1x1(const int in_channels, const int out_channels, const bool 
     // Non-depthwise: store full weight matrix (block-diagonal for grouped convolutions)
     this->_weight.resize(out_channels, in_channels);
     this->_weight.setZero();
+    this->_ramp_weight.setZero(out_channels, in_channels);
     this->_channels = 0;
   }
 
@@ -295,6 +362,7 @@ nam::Conv1x1::Conv1x1(const int in_channels, const int out_channels, const bool 
   {
     this->_bias.resize(out_channels);
     this->_bias.setZero();
+    this->_ramp_bias.setZero(out_channels);
   }
 }
 
@@ -306,12 +374,20 @@ void nam::Conv1x1::SetMaxBufferSize(const int maxBufferSize)
 
 void nam::Conv1x1::set_weights_(std::vector<float>::iterator& weights)
 {
+  const bool capture = kernel_weight_smoothing::capture_target;
+  _ramp_weight_changed = false;
+  _ramp_bias_changed = false;
   if (this->_is_depthwise)
   {
     // Depthwise convolution: one weight per channel
     for (int c = 0; c < this->_channels; c++)
     {
-      this->_depthwise_weight(c) = *(weights++);
+      const float v = *(weights++);
+      if (capture) {
+        const float d = v - this->_depthwise_weight(c);
+        this->_ramp_depthwise_weight(c) = d;
+        _ramp_weight_changed |= (d != 0.f);
+      } else this->_depthwise_weight(c) = v;
     }
   }
   else if (this->_weight.size() > 0)
@@ -331,14 +407,27 @@ void nam::Conv1x1::set_weights_(std::vector<float>::iterator& weights)
       {
         for (auto j = 0; j < in_per_group; j++)
         {
-          this->_weight(g * out_per_group + i, g * in_per_group + j) = *(weights++);
+          const auto row = g * out_per_group + i;
+          const auto col = g * in_per_group + j;
+          const float v = *(weights++);
+          if (capture) {
+            const float d = v - this->_weight(row, col);
+            this->_ramp_weight(row, col) = d;
+            _ramp_weight_changed |= (d != 0.f);
+          } else this->_weight(row, col) = v;
         }
       }
     }
   }
   if (this->_do_bias)
-    for (int i = 0; i < this->_bias.size(); i++)
-      this->_bias(i) = *(weights++);
+    for (int i = 0; i < this->_bias.size(); i++) {
+      const float v = *(weights++);
+      if (capture) {
+        const float d = v - this->_bias(i);
+        this->_ramp_bias(i) = d;
+        _ramp_bias_changed |= (d != 0.f);
+      } else this->_bias(i) = v;
+    }
 }
 
 long nam::Conv1x1::get_out_channels() const
@@ -397,9 +486,9 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
     // output(out_ch, frames) = weight(out_ch, in_ch) * input(in_ch, frames)
     const int out_ch = (int)get_out_channels();
     const int in_ch = (int)get_in_channels();
-    const float* __restrict__ input_ptr = input.data();
-    const float* __restrict__ weight_ptr = this->_weight.data();
-    float* __restrict__ output_ptr = _output.data();
+    const float* NAM_RESTRICT input_ptr = input.data();
+    const float* NAM_RESTRICT weight_ptr = this->_weight.data();
+    float* NAM_RESTRICT output_ptr = _output.data();
     // Use outerStride() instead of in_ch to correctly handle non-contiguous
     // block expressions (e.g. topRows()) where outerStride > rows
     const int in_stride = (int)input.outerStride();
@@ -444,7 +533,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       const float w0 = weight_ptr[0], w1 = weight_ptr[1];
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
         output_ptr[f] = w0 * in_col[0] + w1 * in_col[1];
       }
     }
@@ -456,7 +545,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
         const float b0 = this->_bias(0);
         for (int f = 0; f < num_frames; f++)
         {
-          const float* __restrict__ in_col = input_ptr + f * in_stride;
+          const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
           output_ptr[f] = w0 * in_col[0] + w1 * in_col[1] + w2 * in_col[2] + b0;
         }
         bias_fused = true;
@@ -465,7 +554,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       {
         for (int f = 0; f < num_frames; f++)
         {
-          const float* __restrict__ in_col = input_ptr + f * in_stride;
+          const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
           output_ptr[f] = w0 * in_col[0] + w1 * in_col[1] + w2 * in_col[2];
         }
       }
@@ -477,7 +566,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       const float w01 = weight_ptr[2], w11 = weight_ptr[3];
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
         const float i0 = in_col[0];
         const float i1 = in_col[1];
         output_ptr[f * 2] = w00 * i0 + w01 * i1;
@@ -492,7 +581,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       const float w03 = weight_ptr[6], w13 = weight_ptr[7];
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
         const float i0 = in_col[0];
         const float i1 = in_col[1];
         const float i2 = in_col[2];
@@ -507,7 +596,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       const float w2 = weight_ptr[2], w3 = weight_ptr[3];
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
         output_ptr[f] = w0 * in_col[0] + w1 * in_col[1] + w2 * in_col[2] + w3 * in_col[3];
       }
     }
@@ -517,7 +606,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       const float w01 = weight_ptr[4], w11 = weight_ptr[5], w21 = weight_ptr[6], w31 = weight_ptr[7];
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
         const float i0 = in_col[0];
         const float i1 = in_col[1];
         output_ptr[f * 4] = w00 * i0 + w01 * i1;
@@ -536,7 +625,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
         const float b0 = this->_bias(0), b1 = this->_bias(1), b2 = this->_bias(2);
         for (int f = 0; f < num_frames; f++)
         {
-          const float* __restrict__ in_col = input_ptr + f * in_stride;
+          const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
           const float i0 = in_col[0];
           const float i1 = in_col[1];
           const float i2 = in_col[2];
@@ -550,7 +639,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       {
         for (int f = 0; f < num_frames; f++)
         {
-          const float* __restrict__ in_col = input_ptr + f * in_stride;
+          const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
           const float i0 = in_col[0];
           const float i1 = in_col[1];
           const float i2 = in_col[2];
@@ -566,25 +655,64 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       const float w01 = weight_ptr[4], w11 = weight_ptr[5], w21 = weight_ptr[6], w31 = weight_ptr[7];
       const float w02 = weight_ptr[8], w12 = weight_ptr[9], w22 = weight_ptr[10], w32 = weight_ptr[11];
       const float w03 = weight_ptr[12], w13 = weight_ptr[13], w23 = weight_ptr[14], w33 = weight_ptr[15];
+      if (this->_do_bias)
+      {
+        const float b0 = this->_bias(0), b1 = this->_bias(1), b2 = this->_bias(2), b3 = this->_bias(3);
+        for (int f = 0; f < num_frames; f++)
+        {
+          const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
+          const float i0 = in_col[0];
+          const float i1 = in_col[1];
+          const float i2 = in_col[2];
+          const float i3 = in_col[3];
+          output_ptr[f * 4] = w00 * i0 + w01 * i1 + w02 * i2 + w03 * i3 + b0;
+          output_ptr[f * 4 + 1] = w10 * i0 + w11 * i1 + w12 * i2 + w13 * i3 + b1;
+          output_ptr[f * 4 + 2] = w20 * i0 + w21 * i1 + w22 * i2 + w23 * i3 + b2;
+          output_ptr[f * 4 + 3] = w30 * i0 + w31 * i1 + w32 * i2 + w33 * i3 + b3;
+        }
+        bias_fused = true;
+      }
+      else
+      {
+        for (int f = 0; f < num_frames; f++)
+        {
+          const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
+          const float i0 = in_col[0];
+          const float i1 = in_col[1];
+          const float i2 = in_col[2];
+          const float i3 = in_col[3];
+          output_ptr[f * 4] = w00 * i0 + w01 * i1 + w02 * i2 + w03 * i3;
+          output_ptr[f * 4 + 1] = w10 * i0 + w11 * i1 + w12 * i2 + w13 * i3;
+          output_ptr[f * 4 + 2] = w20 * i0 + w21 * i1 + w22 * i2 + w23 * i3;
+          output_ptr[f * 4 + 3] = w30 * i0 + w31 * i1 + w32 * i2 + w33 * i3;
+        }
+      }
+    }
+    else if (out_ch == 4 && in_ch == 6)
+    {
+      const float w00 = weight_ptr[0], w10 = weight_ptr[1], w20 = weight_ptr[2], w30 = weight_ptr[3];
+      const float w01 = weight_ptr[4], w11 = weight_ptr[5], w21 = weight_ptr[6], w31 = weight_ptr[7];
+      const float w02 = weight_ptr[8], w12 = weight_ptr[9], w22 = weight_ptr[10], w32 = weight_ptr[11];
+      const float w03 = weight_ptr[12], w13 = weight_ptr[13], w23 = weight_ptr[14], w33 = weight_ptr[15];
+      const float w04 = weight_ptr[16], w14 = weight_ptr[17], w24 = weight_ptr[18], w34 = weight_ptr[19];
+      const float w05 = weight_ptr[20], w15 = weight_ptr[21], w25 = weight_ptr[22], w35 = weight_ptr[23];
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
-        const float i0 = in_col[0];
-        const float i1 = in_col[1];
-        const float i2 = in_col[2];
-        const float i3 = in_col[3];
-        output_ptr[f * 4] = w00 * i0 + w01 * i1 + w02 * i2 + w03 * i3;
-        output_ptr[f * 4 + 1] = w10 * i0 + w11 * i1 + w12 * i2 + w13 * i3;
-        output_ptr[f * 4 + 2] = w20 * i0 + w21 * i1 + w22 * i2 + w23 * i3;
-        output_ptr[f * 4 + 3] = w30 * i0 + w31 * i1 + w32 * i2 + w33 * i3;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
+        const float i0 = in_col[0], i1 = in_col[1], i2 = in_col[2];
+        const float i3 = in_col[3], i4 = in_col[4], i5 = in_col[5];
+        output_ptr[f * 4] = w00 * i0 + w01 * i1 + w02 * i2 + w03 * i3 + w04 * i4 + w05 * i5;
+        output_ptr[f * 4 + 1] = w10 * i0 + w11 * i1 + w12 * i2 + w13 * i3 + w14 * i4 + w15 * i5;
+        output_ptr[f * 4 + 2] = w20 * i0 + w21 * i1 + w22 * i2 + w23 * i3 + w24 * i4 + w25 * i5;
+        output_ptr[f * 4 + 3] = w30 * i0 + w31 * i1 + w32 * i2 + w33 * i3 + w34 * i4 + w35 * i5;
       }
     }
     else if (out_ch == 6 && in_ch == 6)
     {
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
-        float* __restrict__ out_col = output_ptr + f * 6;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
+        float* NAM_RESTRICT out_col = output_ptr + f * 6;
         const float i0 = in_col[0], i1 = in_col[1], i2 = in_col[2];
         const float i3 = in_col[3], i4 = in_col[4], i5 = in_col[5];
         for (int o = 0; o < 6; o++)
@@ -594,12 +722,27 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
         }
       }
     }
+    else if (out_ch == 8 && in_ch == 6)
+    {
+      for (int f = 0; f < num_frames; f++)
+      {
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
+        float* NAM_RESTRICT out_col = output_ptr + f * 8;
+        const float i0 = in_col[0], i1 = in_col[1], i2 = in_col[2];
+        const float i3 = in_col[3], i4 = in_col[4], i5 = in_col[5];
+        for (int o = 0; o < 8; o++)
+        {
+          out_col[o] = weight_ptr[o] * i0 + weight_ptr[8 + o] * i1 + weight_ptr[16 + o] * i2 + weight_ptr[24 + o] * i3
+                       + weight_ptr[32 + o] * i4 + weight_ptr[40 + o] * i5;
+        }
+      }
+    }
     else if (out_ch == 8 && in_ch == 8)
     {
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
-        float* __restrict__ out_col = output_ptr + f * 8;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
+        float* NAM_RESTRICT out_col = output_ptr + f * 8;
         const float i0 = in_col[0], i1 = in_col[1], i2 = in_col[2], i3 = in_col[3];
         const float i4 = in_col[4], i5 = in_col[5], i6 = in_col[6], i7 = in_col[7];
         for (int o = 0; o < 8; o++)
@@ -614,8 +757,8 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
     {
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
-        float* __restrict__ out_col = output_ptr + f * 4;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
+        float* NAM_RESTRICT out_col = output_ptr + f * 4;
         const float i0 = in_col[0], i1 = in_col[1], i2 = in_col[2], i3 = in_col[3];
         const float i4 = in_col[4], i5 = in_col[5], i6 = in_col[6], i7 = in_col[7];
         for (int o = 0; o < 4; o++)
@@ -630,8 +773,8 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
     {
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
-        float* __restrict__ out_col = output_ptr + f * 8;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
+        float* NAM_RESTRICT out_col = output_ptr + f * 8;
         const float i0 = in_col[0], i1 = in_col[1], i2 = in_col[2], i3 = in_col[3];
         for (int o = 0; o < 8; o++)
         {
@@ -644,8 +787,8 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       // Generic inline GEMM for any matrix size (avoids Eigen overhead for small matrices)
       for (int f = 0; f < num_frames; f++)
       {
-        const float* __restrict__ in_col = input_ptr + f * in_stride;
-        float* __restrict__ out_col = output_ptr + f * out_ch;
+        const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
+        float* NAM_RESTRICT out_col = output_ptr + f * out_ch;
         for (int o = 0; o < out_ch; o++)
         {
           float sum = 0.0f;
@@ -669,8 +812,8 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
     if (!bias_fused)
     {
       const int out_ch = (int)get_out_channels();
-      float* __restrict__ output_ptr = _output.data();
-      const float* __restrict__ bias_ptr = this->_bias.data();
+      float* NAM_RESTRICT output_ptr = _output.data();
+      const float* NAM_RESTRICT bias_ptr = this->_bias.data();
 
       // Specialized paths for common small channel counts
       if (out_ch == 2)
@@ -711,7 +854,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       {
         for (int f = 0; f < num_frames; f++)
         {
-          float* __restrict__ out_col = output_ptr + f * out_ch;
+          float* NAM_RESTRICT out_col = output_ptr + f * out_ch;
           for (int o = 0; o < out_ch; o++)
           {
             out_col[o] += bias_ptr[o];
@@ -722,5 +865,23 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
 #else
     _output.leftCols(num_frames).colwise() += this->_bias;
 #endif
+  }
+  // Existing fast/fused base convolution stays intact. Add only the delta.
+  const float* alpha = kernel_weight_smoothing::block_alphas;
+  if (alpha && (_ramp_weight_changed || _ramp_bias_changed))
+  {
+    const int out_ch = static_cast<int>(get_out_channels());
+    const int in_ch = static_cast<int>(get_in_channels());
+    for (int f = 0; f < num_frames; ++f)
+      for (int o = 0; o < out_ch; ++o)
+      {
+        float d = _ramp_bias_changed ? _ramp_bias(o) : 0.f;
+        if (_ramp_weight_changed) {
+          if (_is_depthwise) d += _ramp_depthwise_weight(o) * input(o, f);
+          else for (int i = 0; i < in_ch; ++i)
+            d += _ramp_weight(o, i) * input(i, f);
+        }
+        _output(o, f) += alpha[f] * d;
+      }
   }
 }

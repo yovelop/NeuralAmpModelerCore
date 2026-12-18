@@ -37,3 +37,6 @@ docs/_build/
 *.DS_Store
 
 example_audio/output.wav
+
+AGENTS.md
+build_parity/

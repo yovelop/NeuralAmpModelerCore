@@ -1,4 +1,8 @@
 #include "conv1d.h"
+#include "kernel_weight_smoothing.h"
+#include "compiler.h"
+#include <cassert>
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -8,6 +12,11 @@ namespace nam
 
 void Conv1D::set_weights_(std::vector<float>::iterator& weights)
 {
+  const bool capture = kernel_weight_smoothing::capture_target;
+  _ramp_weight_changed = false;
+  _ramp_bias_changed = false;
+  if (!capture)
+    _has_cached_prewarm_state = false;
   if (this->_is_depthwise)
   {
     // Depthwise convolution: one weight per channel per kernel tap
@@ -18,7 +27,12 @@ void Conv1D::set_weights_(std::vector<float>::iterator& weights)
     {
       for (size_t k = 0; k < kernel_size; k++)
       {
-        this->_depthwise_weight[k](c) = *(weights++);
+        const float v = *(weights++);
+        if (capture) {
+          const float d = v - this->_depthwise_weight[k](c);
+          this->_ramp_depthwise_weight[k](c) = d;
+          _ramp_weight_changed |= (d != 0.f);
+        } else this->_depthwise_weight[k](c) = v;
       }
     }
   }
@@ -42,14 +56,27 @@ void Conv1D::set_weights_(std::vector<float>::iterator& weights)
         {
           for (size_t k = 0; k < this->_weight.size(); k++)
           {
-            this->_weight[k](g * out_per_group + i, g * in_per_group + j) = *(weights++);
+            const auto row = g * out_per_group + i;
+            const auto col = g * in_per_group + j;
+            const float v = *(weights++);
+            if (capture) {
+              const float d = v - this->_weight[k](row, col);
+              this->_ramp_weight[k](row, col) = d;
+              _ramp_weight_changed |= (d != 0.f);
+            } else this->_weight[k](row, col) = v;
           }
         }
       }
     }
   }
-  for (long i = 0; i < this->_bias.size(); i++)
-    this->_bias(i) = *(weights++);
+  for (long i = 0; i < this->_bias.size(); i++) {
+    const float v = *(weights++);
+    if (capture) {
+      const float d = v - this->_bias(i);
+      this->_ramp_bias(i) = d;
+      _ramp_bias_changed |= (d != 0.f);
+    } else this->_bias(i) = v;
+  }
 }
 
 void Conv1D::set_size_(const int in_channels, const int out_channels, const int kernel_size, const bool do_bias,
@@ -68,7 +95,8 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
   }
 
   this->_num_groups = groups;
-  this->_dilation = _dilation;
+  this->_base_dilation = std::max(1, _dilation);
+  this->_dilation = this->_base_dilation;
 
   // Check for depthwise convolution: groups == in_channels == out_channels
   // In this case, each channel is processed independently with a single weight per kernel tap,
@@ -80,10 +108,12 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
     // Depthwise: store one weight vector per kernel tap
     this->_channels = in_channels;
     this->_depthwise_weight.resize(kernel_size);
+    this->_ramp_depthwise_weight.resize(kernel_size);
     for (int i = 0; i < kernel_size; i++)
     {
       this->_depthwise_weight[i].resize(in_channels);
       this->_depthwise_weight[i].setZero();
+      this->_ramp_depthwise_weight[i].setZero(in_channels);
     }
     this->_weight.clear(); // Not used for depthwise
   }
@@ -91,11 +121,13 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
   {
     // Non-depthwise: store full weight matrices (block-diagonal for grouped convolutions)
     this->_weight.resize(kernel_size);
+    this->_ramp_weight.resize(kernel_size);
     for (int i = 0; i < kernel_size; i++)
     {
       this->_weight[i].resize(out_channels,
                               in_channels); // y = Ax, input array (C,L)
       this->_weight[i].setZero();
+      this->_ramp_weight[i].setZero(out_channels, in_channels);
     }
     this->_depthwise_weight.clear(); // Not used for non-depthwise
     this->_channels = 0;
@@ -105,9 +137,26 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
   {
     this->_bias.resize(out_channels);
     this->_bias.setZero();
+    this->_ramp_bias.setZero(out_channels);
   }
   else
     this->_bias.resize(0);
+
+  _cached_prewarm_state.resize(in_channels);
+  _cached_prewarm_state.setZero();
+  _has_cached_prewarm_state = false;
+}
+
+void Conv1D::SetDilationScale(const int scale)
+{
+  const int dilation_scale = std::max(1, scale);
+  if (this->_dilation_scale == dilation_scale)
+    return;
+  this->_dilation_scale = dilation_scale;
+  this->_dilation = this->_base_dilation * this->_dilation_scale;
+  _has_cached_prewarm_state = false;
+  if (_max_buffer_size > 0)
+    SetMaxBufferSize(_max_buffer_size);
 }
 
 void Conv1D::set_size_and_weights_(const int in_channels, const int out_channels, const int kernel_size,
@@ -141,6 +190,22 @@ void Conv1D::SetMaxBufferSize(const int maxBufferSize)
   _output.setZero();
 }
 
+void Conv1D::FillHistory(const Eigen::Ref<const Eigen::VectorXf>& sample)
+{
+  _input_buffer.FillWithSample(sample);
+}
+
+void Conv1D::PrewarmFromCache()
+{
+  assert(HasCachedPrewarmState());
+  FillHistory(_cached_prewarm_state);
+}
+
+void Conv1D::CacheStateAsPrewarmed()
+{
+  _input_buffer.CacheLastWrittenSample(_cached_prewarm_state);
+  _has_cached_prewarm_state = true;
+}
 
 void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
 {
@@ -166,15 +231,15 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
     const size_t kernel_size = this->_depthwise_weight.size();
 #ifdef NAM_USE_INLINE_GEMM
     const int channels = this->_channels;
-    float* __restrict__ output_ptr = _output.data();
+    float* NAM_RESTRICT output_ptr = _output.data();
 
     for (size_t k = 0; k < kernel_size; k++)
     {
       const long offset = this->_dilation * (k + 1 - (long)kernel_size);
       const long lookback = -offset;
       auto input_block = _input_buffer.Read(num_frames, lookback);
-      const float* __restrict__ input_ptr = input_block.data();
-      const float* __restrict__ weight_ptr = this->_depthwise_weight[k].data();
+      const float* NAM_RESTRICT input_ptr = input_block.data();
+      const float* NAM_RESTRICT weight_ptr = this->_depthwise_weight[k].data();
 
       // Specialized paths for common channel counts
       if (channels == 4)
@@ -264,7 +329,6 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
     const int out_ch = (int)get_out_channels();
     const int in_ch = (int)get_in_channels();
     const size_t kernel_size = this->_weight.size();
-    const size_t weight_matrix_size = out_ch * in_ch;
 
     // Fused kernel optimization for kernel_size=3
     // Instead of 3 separate passes over output, fuse into single pass
@@ -276,16 +340,15 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
       auto in1 = _input_buffer.Read(num_frames, dil); // middle (k=1)
       auto in2 = _input_buffer.Read(num_frames, 0); // newest (k=2)
 
-      const float* __restrict__ in0_ptr = in0.data();
-      const float* __restrict__ in1_ptr = in1.data();
-      const float* __restrict__ in2_ptr = in2.data();
-      float* __restrict__ output_ptr = _output.data();
+      const float* NAM_RESTRICT in0_ptr = in0.data();
+      const float* NAM_RESTRICT in1_ptr = in1.data();
+      const float* NAM_RESTRICT in2_ptr = in2.data();
+      float* NAM_RESTRICT output_ptr = _output.data();
 
       // Get weight pointers for all 3 taps
-      const size_t wsize = 16; // 4x4
-      const float* __restrict__ w0 = this->_weight[0].data();
-      const float* __restrict__ w1 = this->_weight[1].data();
-      const float* __restrict__ w2 = this->_weight[2].data();
+      const float* NAM_RESTRICT w0 = this->_weight[0].data();
+      const float* NAM_RESTRICT w1 = this->_weight[1].data();
+      const float* NAM_RESTRICT w2 = this->_weight[2].data();
 
       // Cache all weights in registers (48 floats for 3 x 4x4 matrices)
       const float w0_00 = w0[0], w0_10 = w0[1], w0_20 = w0[2], w0_30 = w0[3];
@@ -334,14 +397,14 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
       auto in1 = _input_buffer.Read(num_frames, dil);
       auto in2 = _input_buffer.Read(num_frames, 0);
 
-      const float* __restrict__ in0_ptr = in0.data();
-      const float* __restrict__ in1_ptr = in1.data();
-      const float* __restrict__ in2_ptr = in2.data();
-      float* __restrict__ output_ptr = _output.data();
+      const float* NAM_RESTRICT in0_ptr = in0.data();
+      const float* NAM_RESTRICT in1_ptr = in1.data();
+      const float* NAM_RESTRICT in2_ptr = in2.data();
+      float* NAM_RESTRICT output_ptr = _output.data();
 
-      const float* __restrict__ w0 = this->_weight[0].data();
-      const float* __restrict__ w1 = this->_weight[1].data();
-      const float* __restrict__ w2 = this->_weight[2].data();
+      const float* NAM_RESTRICT w0 = this->_weight[0].data();
+      const float* NAM_RESTRICT w1 = this->_weight[1].data();
+      const float* NAM_RESTRICT w2 = this->_weight[2].data();
 
       // Cache weights (12 floats total)
       const float w0_00 = w0[0], w0_10 = w0[1], w0_01 = w0[2], w0_11 = w0[3];
@@ -371,8 +434,8 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
       auto in4 = _input_buffer.Read(num_frames, dil);
       auto in5 = _input_buffer.Read(num_frames, 0);
 
-      const float* __restrict__ in_ptrs[6] = {in0.data(), in1.data(), in2.data(), in3.data(), in4.data(), in5.data()};
-      float* __restrict__ output_ptr = _output.data();
+      const float* NAM_RESTRICT in_ptrs[6] = {in0.data(), in1.data(), in2.data(), in3.data(), in4.data(), in5.data()};
+      float* NAM_RESTRICT output_ptr = _output.data();
 
       // Cache all 54 weights on stack (6 taps x 3x3 matrix, column-major)
       float w[6][9];
@@ -415,9 +478,9 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
         const long lookback = -offset;
         auto input_block = _input_buffer.Read(num_frames, lookback);
 
-        const float* __restrict__ input_ptr = input_block.data();
-        const float* __restrict__ weight_ptr = this->_weight[k].data();
-        float* __restrict__ output_ptr = _output.data();
+        const float* NAM_RESTRICT input_ptr = input_block.data();
+        const float* NAM_RESTRICT weight_ptr = this->_weight[k].data();
+        float* NAM_RESTRICT output_ptr = _output.data();
 
         // Specialized fully-unrolled paths for common small channel counts
         // These avoid all loop overhead for the tiny matrices in NAM models
@@ -572,8 +635,8 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
           // 6x6 - unroll weights, loop over frames
           for (int f = 0; f < num_frames; f++)
           {
-            const float* __restrict__ in_col = input_ptr + f * 6;
-            float* __restrict__ out_col = output_ptr + f * 6;
+            const float* NAM_RESTRICT in_col = input_ptr + f * 6;
+            float* NAM_RESTRICT out_col = output_ptr + f * 6;
             const float i0 = in_col[0], i1 = in_col[1], i2 = in_col[2];
             const float i3 = in_col[3], i4 = in_col[4], i5 = in_col[5];
             for (int o = 0; o < 6; o++)
@@ -588,8 +651,8 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
           // 8x8 - unroll weights, loop over frames
           for (int f = 0; f < num_frames; f++)
           {
-            const float* __restrict__ in_col = input_ptr + f * 8;
-            float* __restrict__ out_col = output_ptr + f * 8;
+            const float* NAM_RESTRICT in_col = input_ptr + f * 8;
+            float* NAM_RESTRICT out_col = output_ptr + f * 8;
             const float i0 = in_col[0], i1 = in_col[1], i2 = in_col[2], i3 = in_col[3];
             const float i4 = in_col[4], i5 = in_col[5], i6 = in_col[6], i7 = in_col[7];
             for (int o = 0; o < 8; o++)
@@ -598,6 +661,46 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
                             + weight_ptr[24 + o] * i3 + weight_ptr[32 + o] * i4 + weight_ptr[40 + o] * i5
                             + weight_ptr[48 + o] * i6 + weight_ptr[56 + o] * i7;
             }
+          }
+        }
+        else if (out_ch == 8 && in_ch == 4)
+        {
+          // 8x4 fully unrolled
+          const float w00 = weight_ptr[0], w10 = weight_ptr[1], w20 = weight_ptr[2], w30 = weight_ptr[3];
+          const float w40 = weight_ptr[4], w50 = weight_ptr[5], w60 = weight_ptr[6], w70 = weight_ptr[7];
+          const float w01 = weight_ptr[8], w11 = weight_ptr[9], w21 = weight_ptr[10], w31 = weight_ptr[11];
+          const float w41 = weight_ptr[12], w51 = weight_ptr[13], w61 = weight_ptr[14], w71 = weight_ptr[15];
+          const float w02 = weight_ptr[16], w12 = weight_ptr[17], w22 = weight_ptr[18], w32 = weight_ptr[19];
+          const float w42 = weight_ptr[20], w52 = weight_ptr[21], w62 = weight_ptr[22], w72 = weight_ptr[23];
+          const float w03 = weight_ptr[24], w13 = weight_ptr[25], w23 = weight_ptr[26], w33 = weight_ptr[27];
+          const float w43 = weight_ptr[28], w53 = weight_ptr[29], w63 = weight_ptr[30], w73 = weight_ptr[31];
+          for (int f = 0; f < num_frames; f++)
+          {
+            const int in_off = f * 4;
+            const int out_off = f * 8;
+            const float i0 = input_ptr[in_off];
+            const float i1 = input_ptr[in_off + 1];
+            const float i2 = input_ptr[in_off + 2];
+            const float i3 = input_ptr[in_off + 3];
+            output_ptr[out_off] += w00 * i0 + w01 * i1 + w02 * i2 + w03 * i3;
+            output_ptr[out_off + 1] += w10 * i0 + w11 * i1 + w12 * i2 + w13 * i3;
+            output_ptr[out_off + 2] += w20 * i0 + w21 * i1 + w22 * i2 + w23 * i3;
+            output_ptr[out_off + 3] += w30 * i0 + w31 * i1 + w32 * i2 + w33 * i3;
+            output_ptr[out_off + 4] += w40 * i0 + w41 * i1 + w42 * i2 + w43 * i3;
+            output_ptr[out_off + 5] += w50 * i0 + w51 * i1 + w52 * i2 + w53 * i3;
+            output_ptr[out_off + 6] += w60 * i0 + w61 * i1 + w62 * i2 + w63 * i3;
+            output_ptr[out_off + 7] += w70 * i0 + w71 * i1 + w72 * i2 + w73 * i3;
+          }
+        }
+        else if (out_ch == 1 && in_ch == 4)
+        {
+          // 1x4 fully unrolled
+          const float w0 = weight_ptr[0], w1 = weight_ptr[1], w2 = weight_ptr[2], w3 = weight_ptr[3];
+          for (int f = 0; f < num_frames; f++)
+          {
+            const int in_off = f * 4;
+            output_ptr[f] += w0 * input_ptr[in_off] + w1 * input_ptr[in_off + 1] + w2 * input_ptr[in_off + 2]
+                             + w3 * input_ptr[in_off + 3];
           }
         }
         else
@@ -633,8 +736,8 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
 #ifdef NAM_USE_INLINE_GEMM
     // Inline bias addition for small channel counts
     const int out_ch = (int)get_out_channels();
-    float* __restrict__ output_ptr = _output.data();
-    const float* __restrict__ bias_ptr = this->_bias.data();
+    float* NAM_RESTRICT output_ptr = _output.data();
+    const float* NAM_RESTRICT bias_ptr = this->_bias.data();
 
     if (out_ch == 2)
     {
@@ -712,6 +815,37 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
 #else
     _output.leftCols(num_frames).colwise() += this->_bias;
 #endif
+  }
+
+  // Evaluate a second *convolution delta* only for conditioned kernels;
+  // unconditioned dilated kernels still use the original optimized path.
+  const float* alpha = kernel_weight_smoothing::block_alphas;
+  if (alpha && _ramp_weight_changed)
+  {
+    const int out_ch = static_cast<int>(get_out_channels());
+    const int in_ch = static_cast<int>(get_in_channels());
+    const int taps = static_cast<int>(get_kernel_size());
+    for (int k = 0; k < taps; ++k)
+    {
+      const long lookback = this->_dilation * (taps - 1 - k);
+      const auto history = _input_buffer.Read(num_frames, lookback);
+      for (int f = 0; f < num_frames; ++f)
+        for (int o = 0; o < out_ch; ++o)
+        {
+          float d = 0.f;
+          if (_is_depthwise) d = _ramp_depthwise_weight[k](o) * history(o, f);
+          else for (int i = 0; i < in_ch; ++i)
+            d += _ramp_weight[k](o, i) * history(i, f);
+          _output(o, f) += alpha[f] * d;
+        }
+    }
+  }
+  if (alpha && _ramp_bias_changed)
+  {
+    const int out_ch = static_cast<int>(get_out_channels());
+    for (int f = 0; f < num_frames; ++f)
+      for (int o = 0; o < out_ch; ++o)
+        _output(o, f) += alpha[f] * _ramp_bias(o);
   }
 
   // Advance ring buffer write pointer after processing

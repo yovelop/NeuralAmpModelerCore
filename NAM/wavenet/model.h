@@ -44,7 +44,8 @@ public:
   /// \param expected_sample_rate Expected sample rate in Hz (-1.0 if unknown)
   WaveNet(const int in_channels, const std::vector<LayerArrayParams>& layer_array_params, const float head_scale,
           const bool with_head, std::optional<HeadParams> head_params, std::vector<float> weights,
-          std::unique_ptr<DSP> condition_dsp, const double expected_sample_rate = -1.0);
+          std::unique_ptr<DSP> condition_dsp, const double expected_sample_rate = -1.0,
+          nlohmann::json clone_config = nullptr);
 
   /// \brief Destructor
   ~WaveNet() = default;
@@ -58,6 +59,17 @@ public:
   /// \param num_frames Number of frames to process
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames) override;
 
+  using DSP::prewarm;
+  void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
+  bool ConstantInputGivesConstantOutput() const override;
+
+  void SetPrewarmOnReset(const bool prewarmOnReset) override;
+
+  bool SupportsStridedProcess() const override { return NumInputChannels() == 1 && NumOutputChannels() == 1; }
+  void process_strided(const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output, int outputStride,
+                       const int num_frames) override;
+  std::unique_ptr<DSP> CloneForPhase() const override;
+
   /// \brief Set model weights from a vector
   /// \param weights Vector containing all model weights
   void set_weights_(std::vector<float>& weights);
@@ -67,6 +79,27 @@ public:
   void set_weights_(std::vector<float>::iterator& weights);
 
   int GetPrewarmSamples() override { return mPrewarmSamples; };
+
+  void ConfigureKnobFilm(std::vector<detail::KnobFilm> films, Eigen::Index controls)
+  {
+    size_t count = 0;
+    for (auto& array : _layer_arrays) count += array.KnobFilmLayers().size();
+    if (count != films.size() || controls <= 0)
+      throw std::invalid_argument("Invalid knob FiLM layer/control count");
+    _has_knob_film = true;
+    size_t i = 0;
+    for (auto& array : _layer_arrays)
+      for (auto& layer : array.KnobFilmLayers()) layer.SetKnobFilm(std::move(films[i++]), controls);
+  }
+  void SetKnobFilmValues(const Eigen::VectorXf& values)
+  {
+    for (auto& array : _layer_arrays)
+      for (auto& layer : array.KnobFilmLayers()) layer.SetKnobFilmValues(values);
+  }
+
+
+  /// \brief Scale internal temporal convolutions for oversampled processing.
+  void SetTimeScale(const int scale) override;
 
 protected:
   // Element-wise arrays:
@@ -104,9 +137,17 @@ protected:
   virtual int _get_condition_dim() const { return NumInputChannels(); };
 
 private:
+  // Retain the compact source configuration and weights so phase clones can be
+  // created from memory without reopening the .nam file.
+  nlohmann::json _clone_config;
+  std::vector<float> _clone_weights;
+  int _time_scale = 1;
+  bool _has_knob_film = false;
+
   std::vector<detail::LayerArray> _layer_arrays;
 
   float _head_scale;
+  float _ramp_head_scale_delta = 0.f;
 
   std::unique_ptr<detail::Head> _post_stack_head;
   /// Scratch (in_channels × maxBufferSize) for scaled head input when ``_post_stack_head`` is used
@@ -114,6 +155,16 @@ private:
 
   int mPrewarmSamples = 0; // Pre-compute during initialization
 
+  /// Number of frames needed to fill the convolution histories in the layer arrays and optional post-stack head.
+  /// When the conditioning DSP settles to a constant, prewarm it separately, then use this count for the WaveNet pass.
+  int _stack_prewarm_samples = 0;
+
+  std::vector<NAM_SAMPLE> _cached_prewarm_input;
+  std::vector<NAM_SAMPLE> _cached_prewarm_output;
+  bool HasCachedPrewarmState() const;
+  void PrewarmFromCache();
+  void CacheStateAsPrewarmed();
+  void PrewarmStack(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput);
 };
 
 /// \brief Configuration for a WaveNet model
@@ -125,6 +176,7 @@ struct WaveNetConfig : public ModelConfig
   bool with_head;
   std::optional<HeadParams> head_params;
   std::unique_ptr<DSP> condition_dsp;
+  nlohmann::json raw_config;
 
   // Move-only due to unique_ptr
   WaveNetConfig() = default;

@@ -105,6 +105,21 @@ int ratio_to_channels(double ratio, const std::vector<int>& allowed)
   return allowed[idx];
 }
 
+std::vector<double> get_ratio_breakpoints(const std::vector<std::vector<int>>& per_array_allowed_channels)
+{
+  std::vector<double> breakpoints;
+
+  for (const auto& allowed : per_array_allowed_channels)
+  {
+    for (size_t i = 1; i < allowed.size(); ++i)
+      breakpoints.push_back((double)i / (double)allowed.size());
+  }
+
+  std::sort(breakpoints.begin(), breakpoints.end());
+  breakpoints.erase(std::unique(breakpoints.begin(), breakpoints.end()), breakpoints.end());
+  return breakpoints;
+}
+
 // ============================================================================
 // Extract slimmed weights by walking the full weight vector in set_weights_
 // order, using typed LayerArrayParams for dimensions.
@@ -265,7 +280,7 @@ std::vector<wavenet::LayerArrayParams> modify_params_for_channels(
     int new_head_size = (i < num_arrays - 1) ? new_channels_per_array[i + 1] : p.head_size;
 
     modified.push_back(wavenet::LayerArrayParams(
-      new_input_size, p.condition_size, new_head_size, p.head_kernel_size, new_ch, new_bottleneck,
+      new_input_size, p.condition_size, new_head_size, p.head_dilation, p.head_kernel_size, new_ch, new_bottleneck,
       std::vector<int>(p.kernel_sizes), std::vector<int>(p.dilations),
       std::vector<activations::ActivationConfig>(p.activation_configs),
       std::vector<wavenet::GatingMode>(p.gating_modes), p.head_bias, p.groups_input, p.groups_input_mixin,
@@ -291,27 +306,7 @@ bool is_full_size(const std::vector<wavenet::LayerArrayParams>& params, const st
 
 } // anonymous namespace
 
-#ifdef _LIBCPP_VERSION
-void SlimmableWavenet::_pending_clear_release()
-{
-  std::atomic_store_explicit(&_pending_staged, std::shared_ptr<StagedSlimModel>{}, std::memory_order_release);
-}
-
-std::shared_ptr<SlimmableWavenet::StagedSlimModel> SlimmableWavenet::_pending_load_acquire() const
-{
-  return std::atomic_load_explicit(&_pending_staged, std::memory_order_acquire);
-}
-
-void SlimmableWavenet::_pending_store_release(std::shared_ptr<StagedSlimModel> p)
-{
-  std::atomic_store_explicit(&_pending_staged, std::move(p), std::memory_order_release);
-}
-
-std::shared_ptr<SlimmableWavenet::StagedSlimModel> SlimmableWavenet::_pending_exchange_take_acq_rel()
-{
-  return std::atomic_exchange_explicit(&_pending_staged, std::shared_ptr<StagedSlimModel>{}, std::memory_order_acq_rel);
-}
-#else
+#if NAM_HAS_ATOMIC_SHARED_PTR
 void SlimmableWavenet::_pending_clear_release()
 {
   _pending_staged.store({}, std::memory_order_release);
@@ -330,6 +325,26 @@ void SlimmableWavenet::_pending_store_release(std::shared_ptr<StagedSlimModel> p
 std::shared_ptr<SlimmableWavenet::StagedSlimModel> SlimmableWavenet::_pending_exchange_take_acq_rel()
 {
   return _pending_staged.exchange({}, std::memory_order_acq_rel);
+}
+#else
+void SlimmableWavenet::_pending_clear_release()
+{
+  std::atomic_store_explicit(&_pending_staged, std::shared_ptr<StagedSlimModel>{}, std::memory_order_release);
+}
+
+std::shared_ptr<SlimmableWavenet::StagedSlimModel> SlimmableWavenet::_pending_load_acquire() const
+{
+  return std::atomic_load_explicit(&_pending_staged, std::memory_order_acquire);
+}
+
+void SlimmableWavenet::_pending_store_release(std::shared_ptr<StagedSlimModel> p)
+{
+  std::atomic_store_explicit(&_pending_staged, std::move(p), std::memory_order_release);
+}
+
+std::shared_ptr<SlimmableWavenet::StagedSlimModel> SlimmableWavenet::_pending_exchange_take_acq_rel()
+{
+  return std::atomic_exchange_explicit(&_pending_staged, std::shared_ptr<StagedSlimModel>{}, std::memory_order_acq_rel);
 }
 #endif
 
@@ -386,6 +401,23 @@ SlimmableWavenet::SlimmableWavenet(std::vector<wavenet::LayerArrayParams> origin
   _rebuild_model(full_channels);
 }
 
+std::vector<int> SlimmableWavenet::_get_channels_for_slimmable_size(const double val) const
+{
+  const size_t num_arrays = _original_params.size();
+  std::vector<int> target(num_arrays);
+
+  for (size_t i = 0; i < num_arrays; i++)
+  {
+    const auto& allowed = _per_array_allowed_channels[i];
+    if (allowed.empty())
+      target[i] = _original_params[i].channels; // Non-slimmable: keep full
+    else
+      target[i] = ratio_to_channels(val, allowed);
+  }
+
+  return target;
+}
+
 std::unique_ptr<DSP> SlimmableWavenet::_create_wavenet_for_channels(const std::vector<int>& target_channels)
 {
   std::vector<float> weights;
@@ -410,8 +442,11 @@ std::unique_ptr<DSP> SlimmableWavenet::_create_wavenet_for_channels(const std::v
     condition_dsp = get_dsp(_condition_dsp_json);
 
   double sampleRate = _current_sample_rate > 0 ? _current_sample_rate : GetExpectedSampleRate();
-  return std::make_unique<wavenet::WaveNet>(_in_channels, *params_ptr, _head_scale, _with_head, std::nullopt,
-                                            std::move(weights), std::move(condition_dsp), sampleRate);
+  auto model = std::make_unique<wavenet::WaveNet>(_in_channels, *params_ptr, _head_scale, _with_head, std::nullopt,
+                                                  std::move(weights), std::move(condition_dsp), sampleRate);
+  model->SetPrewarmOnReset(GetPrewarmOnReset());
+  model->SetTimeScale(_time_scale);
+  return model;
 }
 
 void SlimmableWavenet::_rebuild_model(const std::vector<int>& target_channels)
@@ -460,7 +495,27 @@ void SlimmableWavenet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const in
     _current_channels = std::move(pack->channels);
   }
   if (_active_model)
-    _active_model->process(input, output, num_frames);
+  _active_model->process(input, output, num_frames);
+}
+
+bool SlimmableWavenet::SupportsStridedProcess() const
+{
+  return _active_model && _active_model->SupportsStridedProcess();
+}
+
+void SlimmableWavenet::process_strided(
+  const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output, int outputStride, const int num_frames)
+{
+  if (auto pack = _pending_exchange_take_acq_rel())
+  {
+    _active_model = std::move(pack->model);
+    _current_channels = std::move(pack->channels);
+  }
+
+  if (!_active_model || !_active_model->SupportsStridedProcess())
+    throw std::runtime_error("SlimmableWavenet active model does not support strided processing.");
+
+  _active_model->process_strided(input, inputStride, output, outputStride, num_frames);
 }
 
 void SlimmableWavenet::prewarm()
@@ -469,6 +524,15 @@ void SlimmableWavenet::prewarm()
     _active_model->prewarm();
   if (auto pending = _pending_load_acquire())
     pending->model->prewarm();
+}
+
+void SlimmableWavenet::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  const auto pending = _pending_load_acquire();
+  if (_active_model)
+    _active_model->prewarm(constantInput, pending ? nullptr : constantOutput);
+  if (pending)
+    pending->model->prewarm(constantInput, constantOutput);
 }
 
 void SlimmableWavenet::Reset(const double sampleRate, const int maxBufferSize)
@@ -481,21 +545,37 @@ void SlimmableWavenet::Reset(const double sampleRate, const int maxBufferSize)
     pending->model->Reset(sampleRate, maxBufferSize);
 }
 
+void SlimmableWavenet::SetTimeScale(const int scale)
+{
+  _time_scale = std::max(1, scale);
+  if (_active_model)
+    _active_model->SetTimeScale(_time_scale);
+  if (auto pending = _pending_load_acquire())
+    pending->model->SetTimeScale(_time_scale);
+}
+
+void SlimmableWavenet::SetPrewarmOnReset(const bool prewarmOnReset)
+{
+  DSP::SetPrewarmOnReset(prewarmOnReset);
+  if (_active_model)
+    _active_model->SetPrewarmOnReset(prewarmOnReset);
+  if (auto pending = _pending_load_acquire())
+    pending->model->SetPrewarmOnReset(prewarmOnReset);
+}
+
 void SlimmableWavenet::SetSlimmableSize(const double val)
 {
-  const size_t num_arrays = _original_params.size();
-  std::vector<int> target(num_arrays);
+  _stage_rebuild_model(_get_channels_for_slimmable_size(val));
+}
 
-  for (size_t i = 0; i < num_arrays; i++)
-  {
-    const auto& allowed = _per_array_allowed_channels[i];
-    if (allowed.empty())
-      target[i] = _original_params[i].channels; // Non-slimmable: keep full
-    else
-      target[i] = ratio_to_channels(val, allowed);
-  }
+std::vector<double> SlimmableWavenet::GetSlimmableSizeBreakpoints() const
+{
+  return get_ratio_breakpoints(_per_array_allowed_channels);
+}
 
-  _stage_rebuild_model(target);
+std::unique_ptr<DSP> SlimmableWavenet::CloneForPhase() const
+{
+  return _active_model ? _active_model->CloneForPhase() : nullptr;
 }
 
 // ============================================================================

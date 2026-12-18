@@ -16,7 +16,10 @@
 
   #include <array>
   #include <memory>
+  #include <span>
+  #include <vector>
 
+  #include "../dsp.h"
   #include "../model_config.h"
   #include "json.hpp"
 
@@ -26,6 +29,16 @@ namespace wavenet
 {
 namespace a2_fast
 {
+
+/// Weight updates preserve the convolution history and never resize storage.
+class MutableWeights
+{
+public:
+  virtual ~MutableWeights() = default;
+  virtual void SetWeights(std::span<const float> weights) = 0;
+  virtual void SetWeightRamp(std::span<const float> start, std::span<const float> target) = 0;
+  virtual void SetBlockAlphas(const float* alphas) noexcept = 0;
+};
 
 /// \brief Number of layers in an A2 layer array.
 constexpr int kNumLayers = 23;
@@ -51,6 +64,12 @@ bool is_a2_shape(const nlohmann::json& config, int* channels);
 /// \brief Build a ModelConfig that instantiates the A2 fast path.
 /// \pre is_a2_shape(config, ...) returned true.
 std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config, double sampleRate);
+
+/// Returns true only for the specialized A2Fast DSP implementation.
+bool is_a2_fast_dsp(const nam::DSP* dsp);
+
+/// Runtime control used by the plugin OS Multi-Core UI.
+void SetFrameOMPRuntimeConfig(bool enabled, int threads, int minFrames, int minChunk);
 
 } // namespace a2_fast
 } // namespace wavenet

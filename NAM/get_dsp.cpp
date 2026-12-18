@@ -1,4 +1,5 @@
-#include <fstream>
+#include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <mutex>
 #include <regex>
@@ -10,6 +11,9 @@
 #include "json.hpp"
 #include "get_dsp.h"
 #include "model_config.h"
+#include "parametric_version.h"
+#include "polyphase.h"
+#include "wav.h"
 
 namespace nam
 {
@@ -139,51 +143,58 @@ std::vector<float> GetWeights(nlohmann::json const& j)
     throw std::runtime_error("Corrupted model file is missing weights.");
 }
 
-std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename)
+void populate_dsp_data(const nlohmann::json& config, dspData& returnedConfig)
 {
-  dspData temp;
-  return get_dsp(config_filename, temp);
-}
+  verify_config_version(config["version"].get<std::string>(), config.value("architecture", std::string{}));
 
-std::unique_ptr<DSP> get_dsp(const nlohmann::json& config)
-{
-  dspData temp;
-  return get_dsp(config, temp);
-}
-
-std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, dspData& returnedConfig)
-{
-  if (!std::filesystem::exists(config_filename))
-    throw std::runtime_error("Config file doesn't exist!\n");
-  std::ifstream i(config_filename);
-  nlohmann::json j;
-  i >> j;
-  get_dsp(j, returnedConfig);
-
-  /*Copy to a new dsp_config object for get_dsp below,
-   since not sure if weights actually get modified as being non-const references on some
-   model constructors inside get_dsp(dsp_config& conf).
-   We need to return unmodified version of dsp_config via returnedConfig.*/
-  dspData conf = returnedConfig;
-
-  return get_dsp(conf);
-}
-
-std::unique_ptr<DSP> get_dsp(const nlohmann::json& config, dspData& returnedConfig)
-{
-  verify_config_version(config["version"].get<std::string>());
-
-  auto architecture = config["architecture"];
   nlohmann::json config_json = config["config"];
   std::vector<float> weights = GetWeights(config);
 
-  // Assign values to returnedConfig
   returnedConfig.version = config["version"].get<std::string>();
   returnedConfig.architecture = config["architecture"].get<std::string>();
   returnedConfig.config = config_json;
   returnedConfig.metadata = config.value("metadata", nlohmann::json());
   returnedConfig.weights = weights;
   returnedConfig.expected_sample_rate = nam::get_sample_rate_from_nam_file(config);
+}
+
+std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, DspLoadOptions options)
+{
+  dspData temp;
+  return get_dsp(config_filename, temp, options);
+}
+
+std::unique_ptr<DSP> get_dsp(const nlohmann::json& config, DspLoadOptions options)
+{
+  dspData temp;
+  return get_dsp(config, temp, options);
+}
+
+std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, dspData& returnedConfig,
+                             DspLoadOptions options)
+{
+  auto extension = config_filename.extension().string();
+  std::transform(extension.begin(), extension.end(), extension.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  if (extension == ".wav")
+  {
+    dspData config;
+    int out_channels;
+    config.weights = detail::load_wav_ir(config_filename, config.expected_sample_rate, out_channels);
+    config.version = LATEST_FULLY_SUPPORTED_NAM_FILE_VERSION;
+    config.architecture = "Linear";
+    config.config = {{"receptive_field", config.weights.size() / out_channels},
+                     {"bias", false},
+                     {"in_channels", 1},
+                     {"out_channels", out_channels}};
+    config.metadata = nullptr;
+    returnedConfig = std::move(config);
+  }
+  else
+  {
+    const auto j = validate_nam_file(config_filename);
+    populate_dsp_data(j, returnedConfig);
+  }
 
   /*Copy to a new dsp_config object for get_dsp below,
    since not sure if weights actually get modified as being non-const references on some
@@ -191,7 +202,20 @@ std::unique_ptr<DSP> get_dsp(const nlohmann::json& config, dspData& returnedConf
    We need to return unmodified version of dsp_config via returnedConfig.*/
   dspData conf = returnedConfig;
 
-  return get_dsp(conf);
+  return get_dsp(conf, options);
+}
+
+std::unique_ptr<DSP> get_dsp(const nlohmann::json& config, dspData& returnedConfig, DspLoadOptions options)
+{
+  populate_dsp_data(config, returnedConfig);
+
+  /*Copy to a new dsp_config object for get_dsp below,
+   since not sure if weights actually get modified as being non-const references on some
+   model constructors inside get_dsp(dsp_config& conf).
+   We need to return unmodified version of dsp_config via returnedConfig.*/
+  dspData conf = returnedConfig;
+
+  return get_dsp(conf, options);
 }
 
 // =============================================================================
@@ -224,9 +248,6 @@ std::unique_ptr<DSP> create_dsp(std::unique_ptr<ModelConfig> config, std::vector
 {
   auto out = config->create(std::move(weights), metadata.sample_rate);
   apply_metadata(*out, metadata);
-  // "pre-warm" the model to settle initial conditions
-  // Can this be removed now that it's part of Reset()?
-  out->prewarm();
   return out;
 }
 
@@ -234,9 +255,12 @@ std::unique_ptr<DSP> create_dsp(std::unique_ptr<ModelConfig> config, std::vector
 // get_dsp(dspData&) — now uses unified path
 // =============================================================================
 
-std::unique_ptr<DSP> get_dsp(dspData& conf)
+namespace
 {
-  verify_config_version(conf.version);
+
+std::unique_ptr<DSP> get_dsp_with_current_prewarm_default(dspData& conf, const DspLoadOptions& options)
+{
+  verify_config_version(conf.version, conf.architecture);
 
   // Extract metadata from JSON
   ModelMetadata metadata;
@@ -255,8 +279,44 @@ std::unique_ptr<DSP> get_dsp(dspData& conf)
     metadata.output_level = extract("output_level_dbu");
   }
 
+  const bool isWaveNet = conf.architecture == "WaveNet";
+  const bool isWaveNetContainer = conf.architecture == "SlimmableContainer";
+  if (options.oversampleFactor > 1 && conf.expected_sample_rate > 0.0
+      && options.oversampleEngine != OversampleEngine::DilationScale
+      && (isWaveNet || isWaveNetContainer))
+  {
+    std::vector<std::unique_ptr<DSP>> phases;
+    phases.reserve(static_cast<size_t>(options.oversampleFactor));
+    for (int phase = 0; phase < options.oversampleFactor; phase++)
+    {
+      auto phaseConfig =
+        ConfigParserRegistry::instance().parse(conf.architecture, conf.config, conf.expected_sample_rate);
+      phases.push_back(create_dsp(std::move(phaseConfig), conf.weights, metadata));
+    }
+
+    const double oversampledRate = conf.expected_sample_rate * static_cast<double>(options.oversampleFactor);
+    return std::make_unique<PolyphaseOversampledDSP>(
+      std::move(phases), oversampledRate, options.oversampleThreads);
+  }
+
   auto model_config = ConfigParserRegistry::instance().parse(conf.architecture, conf.config, conf.expected_sample_rate);
   return create_dsp(std::move(model_config), std::move(conf.weights), metadata);
+}
+
+} // anonymous namespace
+
+std::unique_ptr<DSP> get_dsp(dspData& conf, DspLoadOptions options)
+{
+  if (options.oversampleFactor < 1)
+    throw std::invalid_argument("DspLoadOptions::oversampleFactor must be >= 1.");
+  if (!options.prewarm.has_value())
+    return get_dsp_with_current_prewarm_default(conf, options);
+
+  ScopedPrewarmOnResetDefault scoped_prewarm_default(*options.prewarm);
+  auto dsp = get_dsp_with_current_prewarm_default(conf, options);
+  if (dsp != nullptr)
+    dsp->SetPrewarmOnReset(scoped_prewarm_default.PreviousPrewarmOnReset());
+  return dsp;
 }
 
 double get_sample_rate_from_nam_file(const nlohmann::json& j)

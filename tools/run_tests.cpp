@@ -6,11 +6,17 @@
 #include "test/test_conv1d.cpp"
 #include "test/test_conv_1x1.cpp"
 #include "test/test_convnet.cpp"
+#include "test/test_concat_lstm.cpp"
+#include "test/test_concat_wavenet.cpp"
+#include "test/test_concat_wavenet_parity.cpp"
 #include "test/test_dsp.cpp"
 #include "test/test_film.cpp"
 #include "test/test_film_realtime_safe.cpp"
 #include "test/test_fast_lut.cpp"
 #include "test/test_get_dsp.cpp"
+#include "test/test_hypernet.cpp"
+#include "test/test_hyperwavenet.cpp"
+#include "test/test_hyperwavenet_parity.cpp"
 #include "test/test_ring_buffer.cpp"
 #include "test/test_wavenet/test_layer.cpp"
 #include "test/test_wavenet/test_layer_array.cpp"
@@ -28,6 +34,9 @@
 #include "test/test_input_buffer_verification.cpp"
 #include "test/test_linear.cpp"
 #include "test/test_lstm.cpp"
+#include "test/test_lstm_realtime_safe.cpp"
+#include "test/test_param_ramp.cpp"
+#include "test/test_param_smoothing.cpp"
 #include "test/test_wavenet_configurable_gating.cpp"
 #include "test/test_noncontiguous_blocks.cpp"
 #include "test/test_extensible.cpp"
@@ -84,6 +93,63 @@ int main()
   test_dsp::test_has_output_level();
   test_dsp::test_set_input_level();
   test_dsp::test_set_output_level();
+  test_dsp::test_reset_prewarm_on_reset_default();
+  test_dsp::test_set_prewarm_on_reset();
+  test_dsp::test_reset_and_prewarm_forces_prewarm();
+  test_dsp::test_reset_and_prewarm_restores_prewarm_on_throw();
+  test_dsp::test_scoped_prewarm_on_reset_default();
+
+  test_hypernet::test_encode_continuous_and_switch();
+  test_hypernet::test_switch_validation();
+  test_hypernet::test_full_mode_decode();
+  test_hypernet::test_low_rank_decode();
+  test_hypernet::test_apply_conditioning_offsets();
+  test_hypernet::test_constructor_validation();
+  test_hypernet::test_mixed_targets_and_repeated_calls();
+  test_hyperwavenet::test_load_and_control_hyperwavenet();
+  test_hyperwavenet::test_load_and_control_low_rank_hyperwavenet();
+  test_hyperwavenet::test_reject_condition_dsp_for_now();
+  test_hyperwavenet::test_reject_duplicate_param_names();
+  test_hyperwavenet::test_reject_switch_param_out_of_range();
+  test_hyperwavenet::test_reject_non_integer_switch_index();
+  test_hyperwavenet::test_reject_low_rank_target_under_full_mode();
+  test_hyperwavenet::test_reject_short_weight_blob();
+  test_hyperwavenet::test_reject_export_offset_out_of_range();
+  test_hyperwavenet::test_setparams_process_realtime_safe();
+  test_hyperwavenet::test_reject_packed_layers();
+  test_hyperwavenet::test_reject_duplicate_enum_names();
+  test_hyperwavenet::test_ignores_step_and_avoid_zero();
+  test_hyperwavenet_parity::test_matches_python_golden_and_baked_wavenet();
+  test_hyperwavenet_parity::test_setparams_process_no_allocation_real_model();
+  test_concat_lstm::test_load_and_control();
+  test_concat_lstm::test_matches_manual_lstm();
+  test_concat_lstm::test_parser_validation();
+  test_concat_lstm::test_weight_count_validation();
+  test_concat_lstm::test_setparams_and_process_realtime_safe();
+  test_concat_wavenet::test_load_control_and_continuous_encoding();
+  test_concat_wavenet::test_switch_one_hot_encoding();
+  test_concat_wavenet::test_matches_manual_concat_wavenet();
+  test_concat_wavenet::test_parser_validation();
+  test_concat_wavenet::test_setparams_and_process_realtime_safe();
+  test_concat_wavenet_parity::test_matches_python_golden();
+  test_concat_wavenet_parity::test_matches_manual_concat_wavenet_real_weights();
+  test_concat_wavenet_parity::test_setparams_process_no_allocation_real_model();
+
+  test_param_ramp::test_snap_is_immediate();
+  test_param_ramp::test_lands_exactly_on_target();
+  test_param_ramp::test_advance_past_end_clamps();
+  test_param_ramp::test_retarget_restarts_from_current();
+  test_param_ramp::test_redundant_target_is_ignored();
+  test_param_ramp::test_excluded_values_jump();
+  test_param_ramp::test_zero_length_ramp_steps();
+  test_param_ramp::test_step_matches_advance();
+
+  test_param_smoothing::test_concat_wavenet_conditioning_is_continuous();
+  test_param_smoothing::test_concat_wavenet_switch_steps();
+  test_param_smoothing::test_hyperwavenet_applies_immediately();
+  test_param_smoothing::test_settles_on_the_committed_value();
+  test_param_smoothing::test_reset_settles_rather_than_ramping();
+  test_param_smoothing::test_ramping_is_realtime_safe();
 
   test_linear::test_direct_known_values();
   test_linear::test_fft_matches_direct_irregular_chunks();
@@ -124,6 +190,8 @@ int main()
   test_conv1d::test_process_grouped_dilation();
   test_conv1d::test_process_grouped_channel_isolation();
   test_conv1d::test_get_num_weights_grouped();
+  test_conv1d::test_process_8x4_kernel6_matches_reference();
+  test_conv1d::test_process_1x4_kernel16_matches_reference();
 
   test_conv_1x1::test_construct();
   test_conv_1x1::test_construct_with_groups();
@@ -139,6 +207,9 @@ int main()
   test_conv_1x1::test_process_underscore_grouped();
   test_conv_1x1::test_set_max_buffer_size();
   test_conv_1x1::test_process_multiple_calls();
+  test_conv_1x1::test_process_underscore_4x6_matches_reference();
+  test_conv_1x1::test_process_underscore_8x6_matches_reference();
+  test_conv_1x1::test_process_underscore_4x4_with_bias_matches_reference();
 
   test_film::test_set_max_buffer_size();
   test_film::test_process_bias_only();
@@ -177,6 +248,7 @@ int main()
   test_wavenet::test_output_head::test_wavenet_with_two_layer_post_stack_head_applies_activation_per_layer_input();
   test_wavenet::test_layer_head_config::test_legacy_head_size_and_head_bias_implies_kernel_one();
   test_wavenet::test_layer_head_config::test_nested_head_with_kernel_size_three();
+  test_wavenet::test_layer_head_config::test_nested_head_with_dilation_three();
   test_wavenet::test_full::test_wavenet_multiple_arrays();
   test_wavenet::test_full::test_wavenet_zero_input();
   test_wavenet::test_full::test_wavenet_different_buffer_sizes();
@@ -234,6 +306,13 @@ int main()
   test_lstm::test_lstm_state_evolution();
   test_lstm::test_lstm_no_layers();
 
+  // LSTM real-time safety tests (issue #218)
+  test_lstm_realtime_safe::test_lstm_process_single_layer_realtime_safe();
+  test_lstm_realtime_safe::test_lstm_process_multi_layer_realtime_safe();
+  test_lstm_realtime_safe::test_lstm_process_multichannel_realtime_safe();
+  test_lstm_realtime_safe::test_lstm_process_large_hidden_realtime_safe();
+  test_lstm_realtime_safe::test_lstm_process_consecutive_calls_realtime_safe();
+
   // Gating activations tests
   test_gating_activations::TestGatingActivation::test_basic_functionality();
   test_gating_activations::TestGatingActivation::test_with_custom_activations();
@@ -285,6 +364,14 @@ int main()
   test_get_dsp::test_version_too_early();
   test_get_dsp::test_is_version_supported_core_behavior();
   test_get_dsp::test_register_custom_version_support_checker();
+  test_get_dsp::test_parametric_architecture_registry();
+  test_get_dsp::test_parametric_version_grading();
+  test_get_dsp::test_verify_config_version_is_architecture_scoped();
+  test_get_dsp::test_get_dsp_default_allows_constructor_reset_prewarm();
+  test_get_dsp::test_get_dsp_default_inherits_scoped_prewarm_default();
+  test_get_dsp::test_get_dsp_prewarm_option_suppresses_constructor_reset_prewarm();
+  test_get_dsp::test_get_dsp_prewarm_option_forces_constructor_reset_prewarm();
+  test_get_dsp::test_get_dsp_with_returned_config_constructs_once();
 
   // Finally, some end-to-end tests.
   test_get_dsp::test_load_and_process_nam_files();
@@ -297,6 +384,7 @@ int main()
   test_container::test_container_processes_audio();
   test_container::test_container_slimmable_selects_submodel();
   test_container::test_container_boundary_values();
+  test_container::test_container_slimmable_breakpoints();
   test_container::test_container_empty_submodels_throws();
   test_container::test_container_last_max_value_must_cover_one();
   test_container::test_container_unsorted_submodels_throws();
@@ -320,6 +408,7 @@ int main()
   test_slimmable_wavenet::test_boundary_values();
   test_slimmable_wavenet::test_default_is_max_size();
   test_slimmable_wavenet::test_ratio_mapping();
+  test_slimmable_wavenet::test_slimmable_breakpoints();
   test_slimmable_wavenet::test_from_json();
   test_slimmable_wavenet::test_wavenet_without_slimmable_loads_as_regular();
   test_slimmable_wavenet::test_unsupported_method_throws();
@@ -334,8 +423,12 @@ int main()
   test_a2_fast::test_detector_rejects_wrong_kernel_sizes();
   test_a2_fast::test_detector_rejects_wrong_activation();
   test_a2_fast::test_detector_rejects_gating();
+  test_a2_fast::test_detector_rejects_condition_dsp();
+  test_a2_fast::test_detector_rejects_legacy_gated();
   test_a2_fast::test_matches_generic_nano();
   test_a2_fast::test_matches_generic_standard();
+  test_a2_fast::test_prewarm_matches_generic_nano();
+  test_a2_fast::test_prewarm_matches_generic_standard();
   test_a2_fast::test_process_realtime_safe_nano();
   test_a2_fast::test_process_realtime_safe_standard();
 #endif

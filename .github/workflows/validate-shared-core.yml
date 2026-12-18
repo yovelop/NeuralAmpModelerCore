@@ -1,0 +1,164 @@
+name: Validate shared Core 0.7.0
+on:
+  push:
+    branches: [compat/shared-core-0.7.0]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    name: Existing Core regression baseline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7c7ad6e59e2bd6a94ecbc15486e0d6d14a87a873
+          submodules: recursive
+      - run: |
+          sed -i 's/source_group(NAM ${CMAKE_CURRENT_SOURCE_DIR} FILES/source_group(NAM FILES/' tools/CMakeLists.txt
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --parallel 3 --target run_tests
+          ./build/tools/run_tests
+  core:
+    name: Shared Core A2 and model regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Build native Core tests
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --parallel 3 --target run_tests test_a2_simd_layer test_shared_core_time_scale
+      - name: Verify A2 SIMD and time-scaled phase parity
+        run: |
+          ./build/tools/test_a2_simd_layer
+          ./build/tools/test_shared_core_time_scale
+      - name: Run existing Core tests
+        run: ./build/tools/run_tests
+  consumers:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: NAM On Steroids main (Linux)
+            repo: DLC86/NAM-On-Steroids
+            ref: main
+            kind: nam
+            paths: NeuralAmpModelerCore
+          - label: NAM On Steroids 3.0.0 (Linux)
+            repo: DLC86/NAM-On-Steroids
+            ref: release/v3.0.0
+            kind: nam
+            paths: NeuralAmpModelerCore ParametricCore
+          - label: PNAM Player (Linux)
+            repo: DLC86/NamParametricPlugin
+            ref: main
+            kind: pnam
+            paths: external/nam_core_parametric
+          - label: NeuralAudio (Linux)
+            repo: DLC86/NeuralAudio
+            ref: main
+            kind: neural
+            paths: deps/NeuralAmpModelerCore
+          - label: ParaNAM Trainer playback (Linux)
+            repo: DLC86/ParaNAM-Trainer
+            ref: main
+            kind: trainer
+            paths: external/playback-runtime/external/nam_core_parametric
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure Eigen mirror
+        run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen.git
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          submodules: recursive
+      - name: Install shared Core at the original submodule paths
+        env:
+          CORE_PATHS: ${{ matrix.paths }}
+        run: |
+          for core in $CORE_PATHS; do
+            git -C "$core" fetch --no-tags https://github.com/DLC86/NeuralAmpModelerCore.git "$GITHUB_SHA"
+            git -C "$core" checkout --detach "$GITHUB_SHA"
+            git -C "$core" submodule update --init --recursive
+          done
+      - name: Configure, build and test
+        env:
+          CONSUMER: ${{ matrix.kind }}
+        run: |
+          case "$CONSUMER" in
+            nam)
+              sudo apt-get update -qq
+              sudo apt-get install -y libgtk-3-dev libasound2-dev
+              (cd iPlug2/Dependencies/IPlug && bash ./download-iplug-sdks.sh)
+              (cd iPlug2/Dependencies && bash ./download-prebuilt-libs.sh)
+              cmake -S NeuralAmpModeler/projects/linux-vst3 -B build-check -DCMAKE_BUILD_TYPE=Release
+              cmake --build build-check --parallel 3
+              ctest --test-dir build-check --output-on-failure
+              ;;
+            pnam)
+              sudo apt-get update -qq
+              sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxinerama-dev libxrandr-dev libxcursor-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libgtk-3-dev libcurl4-openssl-dev
+              cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DBUILD_TESTING=ON -DNAM_PARAMETRIC_BUILD_TESTS=ON
+              cmake --build build-check --parallel 3 --target nam_model_smoke_test
+              ctest --test-dir build-check --output-on-failure -R '^favero_pnam$'
+              ;;
+            neural)
+              cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+              cmake --build build-check --parallel 3 --target pnam_test pnam_render
+              ctest --test-dir build-check --output-on-failure
+              ;;
+            trainer)
+              cmake -S native -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+              cmake --build build-check --parallel 3 --target paranam_playback compare_a2_simd_parity
+              ./build-check/compare_a2_simd_parity
+              ;;
+          esac
+  native-plugin:
+    name: NAM On Steroids ${{ matrix.label }} (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: main, ref: compat/shared-core-0.7.0-main, platform: macOS, runner: macos-15 }
+          - { label: main, ref: compat/shared-core-0.7.0-main, platform: Windows, runner: windows-2022 }
+          - { label: 3.0.0, ref: compat/shared-core-0.7.0-v3, platform: macOS, runner: macos-15 }
+          - { label: 3.0.0, ref: compat/shared-core-0.7.0-v3, platform: Windows, runner: windows-2022 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Configure Eigen mirror
+        run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen.git
+      - uses: actions/checkout@v6
+        with:
+          repository: DLC86/NAM-On-Steroids
+          ref: ${{ matrix.ref }}
+          submodules: recursive
+      - name: Install candidate Core in native plugin targets
+        shell: bash
+        run: |
+          for core in NeuralAmpModelerCore ParametricCore; do
+            if test -f "$core/.git"; then
+              git -C "$core" fetch --no-tags https://github.com/DLC86/NeuralAmpModelerCore.git "$GITHUB_SHA"
+              git -C "$core" checkout --detach "$GITHUB_SHA"
+              git -C "$core" submodule update --init --recursive
+            fi
+          done
+      - name: Fetch iPlug2 build dependencies
+        shell: bash
+        run: |
+          cd iPlug2/Dependencies/IPlug
+          bash ./download-iplug-sdks.sh
+          cd ..
+          bash ./download-prebuilt-libs.sh
+      - name: Build macOS plugin
+        if: matrix.platform == 'macOS'
+        working-directory: NeuralAmpModeler/scripts
+        run: bash ./makedist-mac.sh full zip
+      - uses: microsoft/setup-msbuild@v3
+        if: matrix.platform == 'Windows'
+      - name: Build Windows plugin
+        if: matrix.platform == 'Windows'
+        working-directory: NeuralAmpModeler/scripts
+        run: .\makedist-win.bat full zip

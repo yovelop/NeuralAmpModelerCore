@@ -113,25 +113,50 @@ public:
   /// \return Dilation factor
   int get_dilation() const { return this->_dilation; };
 
+  /// \brief Scale the base dilation used by this convolution.
+  /// \param scale Integer scale factor, clamped to at least 1
+  void SetDilationScale(const int scale);
+
   /// \brief Check if bias is used
   /// \return true if bias is present, false otherwise
   bool has_bias() const { return this->_bias.size() > 0; };
 
+  /// \brief Fill the convolution history with one constant sample per input channel
+  void FillHistory(const Eigen::Ref<const Eigen::VectorXf>& sample);
+
+  /// \brief Check whether a steady-state prewarm sample has been cached
+  bool HasCachedPrewarmState() const { return _has_cached_prewarm_state; }
+
+  /// \brief Restore the input history from the cached steady-state sample
+  void PrewarmFromCache();
+
+  /// \brief Cache the most recently written input sample as the steady prewarm state
+  void CacheStateAsPrewarmed();
+
 protected:
   // conv[kernel](cout, cin) - used for non-depthwise convolutions
   std::vector<Eigen::MatrixXf> _weight;
+  std::vector<Eigen::MatrixXf> _ramp_weight;
+  bool _ramp_weight_changed = false;
   // For depthwise convolution (groups == in_channels == out_channels):
   // stores one weight per channel per kernel tap
   std::vector<Eigen::VectorXf> _depthwise_weight;
+  std::vector<Eigen::VectorXf> _ramp_depthwise_weight;
   bool _is_depthwise = false;
   int _channels = 0; // Used for depthwise case (in_channels == out_channels)
   Eigen::VectorXf _bias;
+  Eigen::VectorXf _ramp_bias;
+  bool _ramp_bias_changed = false;
+  int _base_dilation = 1;
   int _dilation;
   int _num_groups;
 
 private:
   RingBuffer _input_buffer; // Ring buffer for input (channels x buffer_size)
+  Eigen::VectorXf _cached_prewarm_state;
+  bool _has_cached_prewarm_state = false;
   Eigen::MatrixXf _output; // Pre-allocated output buffer (out_channels x maxBufferSize)
   int _max_buffer_size = 0; // Stored maxBufferSize
+  int _dilation_scale = 1;
 };
 } // namespace nam

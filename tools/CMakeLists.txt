@@ -1,5 +1,5 @@
 file(GLOB NAM_SOURCES_TOP "${CMAKE_CURRENT_SOURCE_DIR}/../NAM/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/../NAM/*.c")
-file(GLOB NAM_SOURCES_SUB "${CMAKE_CURRENT_SOURCE_DIR}/../NAM/*/*.cpp")
+file(GLOB NAM_SOURCES_SUB "${CMAKE_CURRENT_SOURCE_DIR}/../NAM/*/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/../NAM/*/*/*.cpp")
 set(NAM_SOURCES ${NAM_SOURCES_TOP} ${NAM_SOURCES_SUB})
 
 # TODO: add loadmodel and run_tests to TOOLS?
@@ -18,10 +18,22 @@ include_directories(tools ${AUDIO_DSP_TOOLS_DIR}/dsp)
 
 add_executable(loadmodel loadmodel.cpp ${NAM_SOURCES})
 add_executable(benchmodel benchmodel.cpp ${NAM_SOURCES})
+add_executable(bench_linear bench_linear.cpp ${NAM_SOURCES})
+target_compile_features(bench_linear PUBLIC cxx_std_20)
+set_target_properties(bench_linear PROPERTIES
+	CXX_VISIBILITY_PRESET hidden
+	INTERPROCEDURAL_OPTIMIZATION TRUE
+	PREFIX ""
+)
+if (MSVC)
+	target_compile_options(bench_linear PRIVATE "$<$<CONFIG:RELEASE>:/O2>")
+else()
+	target_compile_options(bench_linear PRIVATE "$<$<CONFIG:RELEASE>:-O3>")
+endif()
 add_executable(render render.cpp ${NAM_SOURCES} ${AUDIO_DSP_TOOLS_WAV_SOURCES})
 target_compile_features(render PUBLIC cxx_std_20)
 # AudioDSPTools wav.cpp has sign-compare issues; don't fail build
-set_source_files_properties(${AUDIO_DSP_TOOLS_WAV_SOURCES} PROPERTIES COMPILE_FLAGS "-Wno-error")
+set_source_files_properties(${AUDIO_DSP_TOOLS_WAV_SOURCES} PROPERTIES COMPILE_FLAGS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-error>")
 set_target_properties(render PROPERTIES
 	CXX_VISIBILITY_PRESET hidden
 	INTERPROCEDURAL_OPTIMIZATION TRUE
@@ -79,7 +91,7 @@ if(ENABLE_ASSERT_TEST)
 	target_compile_definitions(run_tests PRIVATE ADDASSERT)
 endif()
 
-source_group(NAM ${CMAKE_CURRENT_SOURCE_DIR} FILES ${NAM_SOURCES})
+source_group(NAM FILES ${NAM_SOURCES})
 
 target_compile_features(${TOOLS} PUBLIC cxx_std_20)
 
@@ -110,5 +122,14 @@ endif()
 # There's an error in eigen's
 # /Users/steve/src/NeuralAmpModelerCore/Dependencies/eigen/Eigen/src/Core/products/GeneralBlockPanelKernel.h
 # Don't let this break my build on debug:
-set_source_files_properties(../NAM/dsp.cpp PROPERTIES COMPILE_FLAGS "-Wno-error")
-set_source_files_properties(../NAM/conv1d.cpp PROPERTIES COMPILE_FLAGS "-Wno-error")
+set_source_files_properties(../NAM/dsp.cpp PROPERTIES COMPILE_FLAGS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-error>")
+set_source_files_properties(../NAM/conv1d.cpp PROPERTIES COMPILE_FLAGS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-error>")
+
+# Opt-in experiment targets: neither compiles nor runs until explicitly requested.
+if(NAM_ENABLE_A2_FAST)
+  add_executable(test_a2_simd_layer EXCLUDE_FROM_ALL test/test_a2_simd_layer.cpp)
+  add_executable(test_film_a2 EXCLUDE_FROM_ALL test/test_film_a2.cpp ${NAM_SOURCES})
+  add_executable(test_film_a2_fold EXCLUDE_FROM_ALL test/test_film_a2_fold.cpp)
+endif()
+
+add_executable(test_shared_core_time_scale EXCLUDE_FROM_ALL test/test_shared_core_time_scale.cpp ${NAM_SOURCES})

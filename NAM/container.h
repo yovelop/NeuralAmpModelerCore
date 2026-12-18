@@ -35,15 +35,27 @@ public:
   ContainerModel(std::vector<Submodel> submodels, const double expected_sample_rate);
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames) override;
+  bool SupportsStridedProcess() const override;
+  void process_strided(const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output, int outputStride,
+                       const int num_frames) override;
   void prewarm() override;
+  void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
   void Reset(const double sampleRate, const int maxBufferSize) override;
+  void SetPrewarmOnReset(const bool prewarmOnReset) override;
+  void SetTimeScale(const int scale) override;
   void SetSlimmableSize(const double val) override;
+  std::vector<double> GetSlimmableSizeBreakpoints() const override;
   int GetPrewarmSamples() override;
+  std::unique_ptr<DSP> CloneForPhase() const override;
+
 
 private:
+  size_t _get_index_for_slimmable_size(const double val) const;
+
   std::vector<Submodel> _submodels;
   std::atomic<size_t> _active_index{0};
   std::mutex _slim_set_mutex;
+  int _time_scale = 1;
 };
 
 // Config / registration

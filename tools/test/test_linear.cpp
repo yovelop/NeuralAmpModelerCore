@@ -140,13 +140,13 @@ void test_auto_selection()
   assert(short_model.GetRequestedImplementation() == nam::LinearImplementation::Auto);
   assert(short_model.GetActiveImplementation() == nam::LinearImplementation::Direct);
 
-  const auto cutoff_weights = make_weights(256, false);
-  nam::Linear cutoff_model(1, 1, 256, false, cutoff_weights, 48000.0);
+  const auto cutoff_weights = make_weights(1024, false);
+  nam::Linear cutoff_model(1, 1, 1024, false, cutoff_weights, 48000.0);
   assert(cutoff_model.GetRequestedImplementation() == nam::LinearImplementation::Auto);
   assert(cutoff_model.GetActiveImplementation() == nam::LinearImplementation::Direct);
 
-  const auto fft_weights = make_weights(512, false);
-  nam::Linear fft_model(1, 1, 512, false, fft_weights, 48000.0);
+  const auto fft_weights = make_weights(2048, false);
+  nam::Linear fft_model(1, 1, 2048, false, fft_weights, 48000.0);
   assert(fft_model.GetRequestedImplementation() == nam::LinearImplementation::Auto);
   assert(fft_model.GetActiveImplementation() == nam::LinearImplementation::FFT);
 }

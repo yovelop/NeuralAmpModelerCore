@@ -1,0 +1,62 @@
+name: Validate planar A2
+on:
+  push:
+    branches: [feature/a2-planar-simd]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kernel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Native ISA parity
+        if: runner.os != 'Windows'
+        run: |
+          c++ -std=c++17 -O3 tools/test/test_a2_planar.cpp -o /tmp/test_a2_planar
+          /tmp/test_a2_planar
+      - name: MSVC ISA parity
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          cl /std:c++17 /O2 /EHsc tools\test\test_a2_planar.cpp /Fe:planar.exe
+          planar.exe
+      - name: OpenMP AVX dispatch and parity
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          g++ -std=c++17 -O3 -fopenmp tools/test/test_a2_planar.cpp -o /tmp/test_a2_planar_omp
+          OMP_NUM_THREADS=2 /tmp/test_a2_planar_omp
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen.git
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2 --target run_tests test_film_a2 test_shared_core_time_scale
+      - run: |
+          ./build/tools/run_tests
+          ./build/tools/test_film_a2
+          ./build/tools/test_shared_core_time_scale
+          NAM_DISABLE_A2_PLANAR=1 ./build/tools/test_film_a2
+          NAM_DISABLE_A2_PLANAR=1 ./build/tools/test_shared_core_time_scale
+      - name: End-to-end parity with each ARM schedule
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          for isa in neon a72 a76; do
+            NAM_A2_PLANAR_ISA=$isa ./build/tools/run_tests
+            NAM_A2_PLANAR_ISA=$isa ./build/tools/test_film_a2
+            NAM_A2_PLANAR_ISA=$isa ./build/tools/test_shared_core_time_scale
+          done

@@ -1,3 +1,4 @@
+#include "../compiler.h"
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -11,9 +12,10 @@
 #include "../registry.h"
 #include "slimmable.h"
 #include "model.h"
+#include "../kernel_weight_smoothing.h"
 
 #if defined(NAM_ENABLE_A2_FAST)
-  #include "a2_fast.h"
+  #include "../standard/a2/model.h"
 #endif
 
 // detail::Head (WaveNet post-stack head) =====================================
@@ -55,13 +57,36 @@ void nam::wavenet::detail::Head::SetMaxBufferSize(const int maxBufferSize)
     _convs[i].SetMaxBufferSize(maxBufferSize);
 }
 
+bool nam::wavenet::detail::Head::HasCachedPrewarmState() const
+{
+  return std::all_of(_convs.begin(), _convs.end(), [](const Conv1D& conv) { return conv.HasCachedPrewarmState(); });
+}
+
+void nam::wavenet::detail::Head::PrewarmFromCache()
+{
+  for (auto& conv : _convs)
+    conv.PrewarmFromCache();
+}
+
+void nam::wavenet::detail::Head::CacheStateAsPrewarmed()
+{
+  for (auto& conv : _convs)
+    conv.CacheStateAsPrewarmed();
+}
+
+void nam::wavenet::detail::Head::SetTimeScale(const int scale)
+{
+  for (auto& conv : _convs)
+    conv.SetDilationScale(scale);
+}
+
 long nam::wavenet::detail::Head::receptive_field() const
 {
   long rf = 1;
   for (size_t i = 0; i < _convs.size(); i++)
   {
     const long k = _convs[i].get_kernel_size();
-    rf += k - 1;
+    rf += (k - 1) * _convs[i].get_dilation();
   }
   return rf;
 }
@@ -203,6 +228,13 @@ void nam::wavenet::detail::Layer::Process(const Eigen::MatrixXf& input, const Ei
   this->_z.leftCols(num_frames).noalias() =
     _conv.GetOutput().leftCols(num_frames) + _input_mixin.GetOutput().leftCols(num_frames);
 
+  if (_knobFilm)
+  {
+    auto z = _z.leftCols(num_frames).array();
+    z.colwise() *= _knobFilm->scale.array();
+    z.colwise() += _knobFilm->shift.array();
+  }
+
   if (this->_activation_pre_film)
   {
     this->_activation_pre_film->Process_(this->_z, condition, num_frames);
@@ -262,12 +294,15 @@ void nam::wavenet::detail::Layer::Process(const Eigen::MatrixXf& input, const Ei
     if (this->_layer1x1)
     {
       this->_layer1x1->process_(this->_z.topRows(bottleneck), num_frames);
-      if (this->_layer1x1_post_film)
-      {
-        Eigen::MatrixXf& layer1x1_output = this->_layer1x1->GetOutput();
-        this->_layer1x1_post_film->Process_(layer1x1_output, condition, num_frames);
-      }
     }
+  }
+
+  // layer1x1_post_film is independent of the gating mode and must be applied
+  // whenever layer1x1 is active.
+  if (this->_layer1x1 && this->_layer1x1_post_film)
+  {
+    Eigen::MatrixXf& layer1x1_output = this->_layer1x1->GetOutput();
+    this->_layer1x1_post_film->Process_(layer1x1_output, condition, num_frames);
   }
 
   if (this->_head1x1)
@@ -315,12 +350,12 @@ void nam::wavenet::detail::Layer::Process(const Eigen::MatrixXf& input, const Ei
         // Column-major: need to copy column by column with stride
         const int out_rows = (int)bottleneck;
         const int z_rows = (int)this->_z.rows(); // 2*bottleneck for gated
-        const float* __restrict__ src = this->_z.data();
-        float* __restrict__ dst = this->_output_head.data();
+        const float* NAM_RESTRICT src = this->_z.data();
+        float* NAM_RESTRICT dst = this->_output_head.data();
         for (int f = 0; f < num_frames; f++)
         {
-          const float* __restrict__ src_col = src + f * z_rows;
-          float* __restrict__ dst_col = dst + f * out_rows;
+          const float* NAM_RESTRICT src_col = src + f * z_rows;
+          float* NAM_RESTRICT dst_col = dst + f * out_rows;
           for (int r = 0; r < out_rows; r++)
             dst_col[r] = src_col[r];
         }
@@ -341,9 +376,9 @@ void nam::wavenet::detail::Layer::Process(const Eigen::MatrixXf& input, const Ei
     {
       const int channels = (int)this->get_channels();
       const int total = channels * num_frames;
-      const float* __restrict__ in_ptr = input.data();
-      const float* __restrict__ layer_ptr = this->_layer1x1->GetOutput().data();
-      float* __restrict__ out_ptr = this->_output_next_layer.data();
+      const float* NAM_RESTRICT in_ptr = input.data();
+      const float* NAM_RESTRICT layer_ptr = this->_layer1x1->GetOutput().data();
+      float* NAM_RESTRICT out_ptr = this->_output_next_layer.data();
       int i = 0;
       for (; i + 3 < total; i += 4)
       {
@@ -380,7 +415,7 @@ void nam::wavenet::detail::Layer::Process(const Eigen::MatrixXf& input, const Ei
 nam::wavenet::detail::LayerArray::LayerArray(const LayerArrayParams& params)
 : _rechannel(params.input_size, params.channels, false)
 , _head_rechannel(params.head1x1_params.active ? params.head1x1_params.out_channels : params.bottleneck,
-                  params.head_size, params.head_kernel_size, params.head_bias ? 1 : 0, 1, 1)
+                  params.head_size, params.head_kernel_size, params.head_bias ? 1 : 0, params.head_dilation, 1)
 , _head_output_size(params.head1x1_params.active ? params.head1x1_params.out_channels : params.bottleneck)
 {
   const size_t num_layers = params.dilations.size();
@@ -413,22 +448,51 @@ void nam::wavenet::detail::LayerArray::SetMaxBufferSize(const int maxBufferSize)
   this->_head_inputs.resize(this->_head_output_size, maxBufferSize);
 }
 
+void nam::wavenet::detail::LayerArray::SetTimeScale(const int scale)
+{
+  for (auto& layer : _layers)
+    layer.SetTimeScale(scale);
+  _head_rechannel.SetDilationScale(scale);
+}
+
 
 long nam::wavenet::detail::LayerArray::get_receptive_field() const
 {
   long result = 0;
   for (size_t i = 0; i < this->_layers.size(); i++)
     result += this->_layers[i].get_dilation() * (this->_layers[i].get_kernel_size() - 1);
-  result += (long)this->_head_rechannel.get_kernel_size() - 1;
+  result += this->_head_rechannel.get_dilation() * ((long)this->_head_rechannel.get_kernel_size() - 1);
   return result;
 }
 
+bool nam::wavenet::detail::LayerArray::HasCachedPrewarmState() const
+{
+  return _head_rechannel.HasCachedPrewarmState() && std::all_of(_layers.begin(), _layers.end(), [](const Layer& layer) {
+           return layer.HasCachedPrewarmState();
+         });
+}
+
+void nam::wavenet::detail::LayerArray::PrewarmFromCache()
+{
+  for (auto& layer : _layers)
+    layer.PrewarmFromCache();
+  _head_rechannel.PrewarmFromCache();
+}
+
+void nam::wavenet::detail::LayerArray::CacheStateAsPrewarmed()
+{
+  for (auto& layer : _layers)
+    layer.CacheStateAsPrewarmed();
+  _head_rechannel.CacheStateAsPrewarmed();
+}
 
 void nam::wavenet::detail::LayerArray::Process(const Eigen::MatrixXf& layer_inputs, const Eigen::MatrixXf& condition,
                                                const int num_frames)
 {
-  // Zero head inputs accumulator (first layer array)
-  this->_head_inputs.setZero();
+  // Zero head inputs accumulator (first layer array). Only the first num_frames columns are ever
+  // read this call, so zeroing the whole maxBufferSize-wide buffer is wasted work when the host
+  // processes blocks smaller than the maximum it reserved.
+  this->_head_inputs.leftCols(num_frames).setZero();
   ProcessInner(layer_inputs, condition, num_frames);
 }
 
@@ -475,8 +539,8 @@ void nam::wavenet::detail::LayerArray::ProcessInner(const Eigen::MatrixXf& layer
 #ifdef NAM_USE_INLINE_GEMM
     {
       const int total = (int)this->_head_output_size * num_frames;
-      const float* __restrict__ src = this->_layers[i].GetOutputHead().data();
-      float* __restrict__ dst = this->_head_inputs.data();
+      const float* NAM_RESTRICT src = this->_layers[i].GetOutputHead().data();
+      float* NAM_RESTRICT dst = this->_head_inputs.data();
       int j = 0;
       for (; j + 3 < total; j += 4)
       {
@@ -554,11 +618,16 @@ nam::wavenet::WaveNet::WaveNet(const int in_channels,
                                const std::vector<nam::wavenet::LayerArrayParams>& layer_array_params,
                                const float head_scale, const bool with_head, std::optional<HeadParams> head_params,
                                std::vector<float> weights, std::unique_ptr<DSP> condition_dsp,
-                               const double expected_sample_rate)
+                               const double expected_sample_rate, nlohmann::json clone_config)
 : DSP(in_channels, wave_net_output_channels(layer_array_params, with_head, head_params), expected_sample_rate)
 , _condition_dsp(std::move(condition_dsp))
+, _clone_config(std::move(clone_config))
 , _head_scale(head_scale)
+, _cached_prewarm_input(in_channels)
+, _cached_prewarm_output(NumOutputChannels())
 {
+  _clone_weights = weights;
+
   // Assert that if there's a condition DSP, its input is compatible with what it'll get from this WaveNet:
   if (this->_condition_dsp != nullptr)
   {
@@ -613,11 +682,11 @@ nam::wavenet::WaveNet::WaveNet(const int in_channels,
   this->set_weights_(weights);
 
   // Finally, figure out how much pre-warming is needed for this model.
-  mPrewarmSamples = this->_condition_dsp != nullptr ? this->_condition_dsp->GetPrewarmSamples() : 1;
   for (size_t i = 0; i < this->_layer_arrays.size(); i++)
-    mPrewarmSamples += this->_layer_arrays[i].get_receptive_field();
+    _stack_prewarm_samples += this->_layer_arrays[i].get_receptive_field();
   if (this->_post_stack_head != nullptr)
-    mPrewarmSamples += this->_post_stack_head->receptive_field() - 1;
+    _stack_prewarm_samples += this->_post_stack_head->receptive_field() - 1;
+  mPrewarmSamples = _stack_prewarm_samples + (_condition_dsp != nullptr ? _condition_dsp->GetPrewarmSamples() : 1);
 }
 
 void nam::wavenet::WaveNet::set_weights_(std::vector<float>& weights)
@@ -629,7 +698,10 @@ void nam::wavenet::WaveNet::set_weights_(std::vector<float>& weights)
     this->_layer_arrays[i].set_weights_(it);
   if (this->_post_stack_head != nullptr)
     this->_post_stack_head->set_weights_(it);
-  this->_head_scale = *(it++); // TODO `LayerArray.absorb_head_scale()`
+  const float scale = *(it++);
+  if (kernel_weight_smoothing::capture_target)
+    _ramp_head_scale_delta = scale - _head_scale;
+  else { _head_scale = scale; _ramp_head_scale_delta = 0.f; }
   if (it != weights.end())
   {
     std::stringstream ss;
@@ -642,6 +714,35 @@ void nam::wavenet::WaveNet::set_weights_(std::vector<float>& weights)
     ss << "Weight mismatch: provided " << weights.size() << " weights, but the model expects more.";
     throw std::runtime_error(ss.str().c_str());
   }
+}
+
+void nam::wavenet::WaveNet::SetTimeScale(const int scale)
+{
+  _time_scale = std::max(1, scale);
+  if (_condition_dsp != nullptr)
+    _condition_dsp->SetTimeScale(_time_scale);
+  for (auto& layer_array : _layer_arrays)
+    layer_array.SetTimeScale(_time_scale);
+  if (_post_stack_head != nullptr)
+    _post_stack_head->SetTimeScale(_time_scale);
+
+  _stack_prewarm_samples = 0;
+  for (const auto& layer_array : _layer_arrays)
+    _stack_prewarm_samples += layer_array.get_receptive_field();
+  if (_post_stack_head != nullptr)
+    _stack_prewarm_samples += _post_stack_head->receptive_field() - 1;
+  mPrewarmSamples = _stack_prewarm_samples + (_condition_dsp ? _condition_dsp->GetPrewarmSamples() : 1);
+}
+
+std::unique_ptr<nam::DSP> nam::wavenet::WaveNet::CloneForPhase() const
+{
+  if (_clone_config.is_null() || _clone_config.empty())
+    return nullptr;
+
+  auto config = parse_config_json(_clone_config, GetExpectedSampleRate());
+  auto clone = config.create(_clone_weights, GetExpectedSampleRate());
+  clone->SetTimeScale(_time_scale);
+  return clone;
 }
 
 void nam::wavenet::WaveNet::SetMaxBufferSize(const int maxBufferSize)
@@ -687,6 +788,132 @@ void nam::wavenet::WaveNet::SetMaxBufferSize(const int maxBufferSize)
     this->_post_stack_head->SetMaxBufferSize(maxBufferSize);
     this->_scaled_head_scratch.resize(this->_post_stack_head->in_channels(), maxBufferSize);
   }
+}
+
+void nam::wavenet::WaveNet::SetPrewarmOnReset(const bool prewarmOnReset)
+{
+  DSP::SetPrewarmOnReset(prewarmOnReset);
+  if (this->_condition_dsp != nullptr)
+    this->_condition_dsp->SetPrewarmOnReset(prewarmOnReset);
+}
+
+bool nam::wavenet::WaveNet::ConstantInputGivesConstantOutput() const
+{
+  return _condition_dsp == nullptr || _condition_dsp->ConstantInputGivesConstantOutput();
+}
+
+void nam::wavenet::WaveNet::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  if (_has_knob_film)
+  {
+    DSP::prewarm(constantInput, constantOutput);
+    return;
+  }
+
+  if (_condition_dsp != nullptr)
+  {
+    if (_condition_dsp->ConstantInputGivesConstantOutput())
+    {
+      if (GetMaxBufferSize() == 0)
+        SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
+
+      // Warm the conditioner separately so the stack only has to run for its own receptive field.
+      std::vector<NAM_SAMPLE> sample(NumInputChannels(), 0.0);
+      if (constantInput != nullptr)
+        std::copy_n(constantInput, NumInputChannels(), sample.begin());
+      std::vector<NAM_SAMPLE*> input_ptrs(sample.size());
+      for (size_t ch = 0; ch < sample.size(); ++ch)
+        input_ptrs[ch] = &sample[ch];
+      _set_condition_array(input_ptrs.data(), 1);
+      sample.resize(_condition_input.rows());
+      for (size_t ch = 0; ch < sample.size(); ++ch)
+        sample[ch] = _condition_input(ch, 0);
+      _condition_dsp->prewarm(sample.data());
+      PrewarmStack(constantInput, constantOutput);
+    }
+    else
+      DSP::prewarm(constantInput, constantOutput);
+    return;
+  }
+
+  if (GetMaxBufferSize() == 0)
+    SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
+
+  const bool input_matches = constantInput == nullptr
+                               ? std::all_of(_cached_prewarm_input.begin(), _cached_prewarm_input.end(),
+                                             [](NAM_SAMPLE x) { return x == 0; })
+                               : std::equal(_cached_prewarm_input.begin(), _cached_prewarm_input.end(), constantInput);
+  if (input_matches && HasCachedPrewarmState())
+    PrewarmFromCache();
+  else
+  {
+    DSP::prewarm(constantInput, _cached_prewarm_output.data());
+    if (constantInput == nullptr)
+      std::fill(_cached_prewarm_input.begin(), _cached_prewarm_input.end(), (NAM_SAMPLE)0.0);
+    else
+      std::copy_n(constantInput, NumInputChannels(), _cached_prewarm_input.begin());
+    CacheStateAsPrewarmed();
+  }
+
+  if (constantOutput != nullptr)
+    std::copy(_cached_prewarm_output.begin(), _cached_prewarm_output.end(), constantOutput);
+}
+
+void nam::wavenet::WaveNet::PrewarmStack(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  int remaining = std::max(_stack_prewarm_samples, 0);
+  if (remaining == 0 && constantOutput == nullptr)
+    return;
+
+  const int frames = remaining == 0 ? 1 : std::max(GetMaxBufferSize(), 1);
+  const int inputs = NumInputChannels();
+  const int outputs = NumOutputChannels();
+  std::vector<std::vector<NAM_SAMPLE>> input_buffers(inputs), output_buffers(outputs);
+  std::vector<NAM_SAMPLE*> input_ptrs(inputs), output_ptrs(outputs);
+  for (int ch = 0; ch < inputs; ++ch)
+  {
+    input_buffers[ch].resize(frames, constantInput == nullptr ? 0.0 : constantInput[ch]);
+    input_ptrs[ch] = input_buffers[ch].data();
+  }
+  for (int ch = 0; ch < outputs; ++ch)
+  {
+    output_buffers[ch].resize(frames);
+    output_ptrs[ch] = output_buffers[ch].data();
+  }
+
+  do
+  {
+    process(input_ptrs.data(), output_ptrs.data(), frames);
+    remaining -= frames;
+  } while (remaining > 0);
+
+  if (constantOutput != nullptr)
+    for (int ch = 0; ch < outputs; ++ch)
+      constantOutput[ch] = output_buffers[ch].back();
+}
+
+bool nam::wavenet::WaveNet::HasCachedPrewarmState() const
+{
+  if (!std::all_of(_layer_arrays.begin(), _layer_arrays.end(),
+                   [](const detail::LayerArray& layer_array) { return layer_array.HasCachedPrewarmState(); }))
+    return false;
+  return _post_stack_head == nullptr || _post_stack_head->HasCachedPrewarmState();
+}
+
+void nam::wavenet::WaveNet::PrewarmFromCache()
+{
+  for (auto& layer_array : _layer_arrays)
+    layer_array.PrewarmFromCache();
+  if (_post_stack_head != nullptr)
+    _post_stack_head->PrewarmFromCache();
+}
+
+void nam::wavenet::WaveNet::CacheStateAsPrewarmed()
+{
+  for (auto& layer_array : _layer_arrays)
+    layer_array.CacheStateAsPrewarmed();
+  if (_post_stack_head != nullptr)
+    _post_stack_head->CacheStateAsPrewarmed();
 }
 
 void nam::wavenet::WaveNet::_process_condition(const int num_frames)
@@ -773,7 +1000,11 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
     for (int ch = 0; ch < head_in; ch++)
     {
       for (int s = 0; s < num_frames; s++)
-        this->_scaled_head_scratch(ch, s) = this->_head_scale * final_head_outputs(ch, s);
+      {
+        const float* alphas = kernel_weight_smoothing::block_alphas;
+        const float scale = _head_scale + (alphas ? alphas[s] * _ramp_head_scale_delta : 0.f);
+        this->_scaled_head_scratch(ch, s) = scale * final_head_outputs(ch, s);
+      }
     }
     this->_post_stack_head->process(this->_scaled_head_scratch, num_frames);
     const Eigen::MatrixXf& head_out = this->_post_stack_head->get_last_output();
@@ -781,8 +1012,8 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
 
     if (out_channels == 1)
     {
-      const float* __restrict__ src = head_out.data();
-      NAM_SAMPLE* __restrict__ dst = output[0];
+      const float* NAM_RESTRICT src = head_out.data();
+      NAM_SAMPLE* NAM_RESTRICT dst = output[0];
       for (int s = 0; s < num_frames; s++)
         dst[s] = (NAM_SAMPLE)src[s];
     }
@@ -804,11 +1035,12 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
   {
     // Single channel: data is contiguous
     const float scale = this->_head_scale;
-    const float* __restrict__ src = final_head_outputs.data();
-    NAM_SAMPLE* __restrict__ dst = output[0];
+    const float* NAM_RESTRICT src = final_head_outputs.data();
+    NAM_SAMPLE* NAM_RESTRICT dst = output[0];
     for (int s = 0; s < num_frames; s++)
     {
-      dst[s] = scale * src[s];
+      const float* alphas = kernel_weight_smoothing::block_alphas;
+      dst[s] = (scale + (alphas ? alphas[s] * _ramp_head_scale_delta : 0.f)) * src[s];
     }
   }
   else
@@ -818,10 +1050,71 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
     {
       for (int s = 0; s < num_frames; s++)
       {
-        output[ch][s] = this->_head_scale * final_head_outputs(ch, s);
+        const float* alphas = kernel_weight_smoothing::block_alphas;
+        const float scale = _head_scale + (alphas ? alphas[s] * _ramp_head_scale_delta : 0.f);
+        output[ch][s] = scale * final_head_outputs(ch, s);
       }
     }
   }
+}
+
+
+void nam::wavenet::WaveNet::process_strided(
+  const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output, int outputStride, const int num_frames)
+{
+  assert(num_frames <= mMaxBufferSize);
+
+  if (NumInputChannels() != 1 || NumOutputChannels() != 1)
+    throw std::runtime_error("WaveNet::process_strided supports mono models only.");
+
+  for (int j = 0; j < num_frames; j++)
+    this->_condition_input(0, j) = input[static_cast<size_t>(j) * inputStride];
+
+  this->_process_condition(num_frames);
+
+  // Main layer arrays:
+  for (size_t i = 0; i < this->_layer_arrays.size(); i++)
+  {
+    if (i == 0)
+    {
+      this->_layer_arrays[i].Process(this->_condition_input, this->_condition_output, num_frames);
+    }
+    else
+    {
+      Eigen::MatrixXf& prev_layer_outputs = this->_layer_arrays[i - 1].GetLayerOutputs();
+      Eigen::MatrixXf& prev_head_outputs = this->_layer_arrays[i - 1].GetHeadOutputs();
+      this->_layer_arrays[i].Process(prev_layer_outputs, this->_condition_output, prev_head_outputs, num_frames);
+    }
+  }
+
+  auto& final_head_outputs = this->_layer_arrays.back().GetHeadOutputs();
+
+  if (this->_post_stack_head != nullptr)
+  {
+    assert(final_head_outputs.rows() == this->_post_stack_head->in_channels());
+    const int head_in = this->_post_stack_head->in_channels();
+    for (int ch = 0; ch < head_in; ch++)
+    {
+      for (int s = 0; s < num_frames; s++)
+        this->_scaled_head_scratch(ch, s) = this->_head_scale * final_head_outputs(ch, s);
+    }
+
+    this->_post_stack_head->process(this->_scaled_head_scratch, num_frames);
+    const Eigen::MatrixXf& head_out = this->_post_stack_head->get_last_output();
+    assert(head_out.rows() == 1);
+
+    const float* NAM_RESTRICT src = head_out.data();
+    for (int s = 0; s < num_frames; s++)
+      output[static_cast<size_t>(s) * outputStride] = (NAM_SAMPLE)src[s];
+    return;
+  }
+
+  assert(final_head_outputs.rows() == 1);
+
+  const float scale = this->_head_scale;
+  const float* NAM_RESTRICT src = final_head_outputs.data();
+  for (int s = 0; s < num_frames; s++)
+    output[static_cast<size_t>(s) * outputStride] = (NAM_SAMPLE)(scale * src[s]);
 }
 
 // Config parser - extracts all configuration from JSON without constructing the DSP
@@ -829,6 +1122,7 @@ nam::wavenet::WaveNetConfig nam::wavenet::parse_config_json(const nlohmann::json
                                                             const double expectedSampleRate)
 {
   WaveNetConfig wc;
+  wc.raw_config = config;
 
   // Condition DSP (eagerly built via get_dsp)
   if ((config.find("condition_dsp") != config.end()) && !config["condition_dsp"].is_null())
@@ -869,6 +1163,7 @@ nam::wavenet::WaveNetConfig nam::wavenet::parse_config_json(const nlohmann::json
     const int condition_size = layer_config["condition_size"];
 
     int head_size = 0;
+    int head_dilation = 1;
     int head_kernel_size = 1;
     bool head_bias = false;
 
@@ -881,6 +1176,12 @@ nam::wavenet::WaveNetConfig nam::wavenet::parse_config_json(const nlohmann::json
         throw std::runtime_error("Layer array " + std::to_string(i) + ": 'head' must be a JSON object");
       }
       head_size = head_json.at("out_channels").get<int>();
+
+      if (head_json.contains("head_dilation"))
+      {
+        head_dilation = head_json.at("head_dilation").get<int>();
+      }
+
       head_kernel_size = head_json.at("kernel_size").get<int>();
       head_bias = head_json.at("bias").get<bool>();
     }
@@ -1137,11 +1438,11 @@ nam::wavenet::WaveNetConfig nam::wavenet::parse_config_json(const nlohmann::json
     }
 
     wc.layer_array_params.push_back(nam::wavenet::LayerArrayParams(
-      input_size, condition_size, head_size, head_kernel_size, channels, bottleneck, std::move(kernel_sizes), dilations,
-      std::move(activation_configs), std::move(gating_modes), head_bias, groups, groups_input_mixin, layer1x1_params,
-      head1x1_params, std::move(secondary_activation_configs), conv_pre_film_params, conv_post_film_params,
-      input_mixin_pre_film_params, input_mixin_post_film_params, activation_pre_film_params,
-      activation_post_film_params, _layer1x1_post_film_params, head1x1_post_film_params));
+      input_size, condition_size, head_size, head_dilation, head_kernel_size, channels, bottleneck,
+      std::move(kernel_sizes), dilations, std::move(activation_configs), std::move(gating_modes), head_bias, groups,
+      groups_input_mixin, layer1x1_params, head1x1_params, std::move(secondary_activation_configs),
+      conv_pre_film_params, conv_post_film_params, input_mixin_pre_film_params, input_mixin_post_film_params,
+      activation_pre_film_params, activation_post_film_params, _layer1x1_post_film_params, head1x1_post_film_params));
   }
 
   wc.with_head = config.find("head") != config.end() && !config["head"].is_null();
@@ -1188,7 +1489,7 @@ std::unique_ptr<nam::DSP> nam::wavenet::WaveNetConfig::create(std::vector<float>
 {
   return std::make_unique<nam::wavenet::WaveNet>(in_channels, layer_array_params, head_scale, with_head,
                                                  std::move(head_params), std::move(weights), std::move(condition_dsp),
-                                                 sampleRate);
+                                                 sampleRate, std::move(raw_config));
 }
 
 namespace
@@ -1223,8 +1524,8 @@ std::unique_ptr<nam::ModelConfig> nam::wavenet::create_config(const nlohmann::js
     return nam::slimmable_wavenet::create_config(config, sampleRate);
 
 #if defined(NAM_ENABLE_A2_FAST)
-  if (int a2_channels = 0; nam::wavenet::a2_fast::is_a2_shape(config, &a2_channels))
-    return nam::wavenet::a2_fast::create_a2_fast_config(config, sampleRate);
+  if (int a2_channels = 0; nam::a2::is_a2_shape(config, &a2_channels))
+    return nam::a2::create_a2_fast_config(config, sampleRate);
 #endif
 
   auto wc = std::make_unique<WaveNetConfig>();

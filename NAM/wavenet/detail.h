@@ -3,6 +3,8 @@
 #include "params.h"
 
 #include <memory>
+#include <optional>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,6 +21,12 @@ namespace wavenet
 {
 namespace detail
 {
+
+struct KnobFilm
+{
+  Eigen::MatrixXf scaleWeights, shiftWeights;
+  Eigen::VectorXf bias, scale, shift;
+};
 
 /// \brief A single WaveNet layer block
 ///
@@ -162,6 +170,9 @@ public:
   /// \param weights Iterator to the weights vector. Will be advanced as weights are consumed.
   void set_weights_(std::vector<float>::iterator& weights);
 
+  /// \brief Scale the temporal dilation of the layer's Conv1D.
+  void SetTimeScale(const int scale) { _conv.SetDilationScale(scale); }
+
   /// \brief Process a block of frames
   ///
   /// Performs the complete layer computation:
@@ -218,11 +229,40 @@ public:
 
   /// \brief Access Conv1D for Reset() propagation (needed for LayerArray)
   /// \return Reference to the internal Conv1D object
+
+  // Faverooo PNAM v1: affine modulation of the summed preactivation.
+  // Allocations happen at load time; changing controls never rewrites kernels.
+  void SetKnobFilm(KnobFilm film, Eigen::Index controls)
+  {
+    const auto channels = _conv.get_out_channels();
+    if (film.scaleWeights.rows() != channels || film.shiftWeights.rows() != channels ||
+        film.bias.size() != channels || film.scaleWeights.cols() != controls ||
+        film.shiftWeights.cols() != controls || !film.scaleWeights.allFinite() ||
+        !film.shiftWeights.allFinite() || !film.bias.allFinite())
+      throw std::invalid_argument("Invalid knob FiLM coefficients");
+    film.scale.resize(channels);
+    film.shift.resize(channels);
+    _knobFilm = std::move(film);
+  }
+  void SetKnobFilmValues(const Eigen::VectorXf& values)
+  {
+    if (!_knobFilm) return;
+    auto& film = *_knobFilm;
+    film.scale.noalias() = film.scaleWeights * values;
+    film.scale.array() += 1.0f;
+    film.shift.noalias() = film.shiftWeights * values;
+    film.shift += film.bias;
+  }
+
   Conv1D& get_conv() { return _conv; }
 
   /// \brief Access Conv1D (const version)
   /// \return Const reference to the internal Conv1D object
   const Conv1D& get_conv() const { return _conv; }
+
+  bool HasCachedPrewarmState() const { return _conv.HasCachedPrewarmState(); }
+  void PrewarmFromCache() { _conv.PrewarmFromCache(); }
+  void CacheStateAsPrewarmed() { _conv.CacheStateAsPrewarmed(); }
 
 private:
   // The dilated convolution at the front of the block
@@ -235,6 +275,7 @@ private:
   std::unique_ptr<Conv1x1> _head1x1;
   // The internal state
   Eigen::MatrixXf _z;
+  std::optional<KnobFilm> _knobFilm;
   // Output to next layer (residual connection: input + layer1x1 output, or just input if layer1x1 inactive)
   Eigen::MatrixXf _output_next_layer;
   // Output to head (skip connection: activated conv output)
@@ -275,6 +316,7 @@ private:
 class LayerArray
 {
 public:
+  std::vector<Layer>& KnobFilmLayers() { return _layers; }
   /// \brief Constructor with LayerArrayParams
   /// \param params Parameters for constructing the layer array
   LayerArray(const LayerArrayParams& params);
@@ -328,12 +370,19 @@ public:
   /// \param it Iterator to the weights vector. Will be advanced as weights are consumed.
   void set_weights_(std::vector<float>::iterator& it);
 
+  /// \brief Scale all temporal Conv1D dilations in the layer array.
+  void SetTimeScale(const int scale);
+
   /// \brief Get the "zero-indexed" receptive field
   ///
   /// The receptive field is the number of input samples that affect the output.
   /// A 1x1 convolution is defined to have a zero-indexed receptive field of zero.
   /// \return Receptive field size
   long get_receptive_field() const;
+
+  bool HasCachedPrewarmState() const;
+  void PrewarmFromCache();
+  void CacheStateAsPrewarmed();
 
 private:
   // The rechannel before the layers
@@ -366,6 +415,7 @@ public:
 
   void set_weights_(std::vector<float>::iterator& weights);
   void SetMaxBufferSize(int maxBufferSize);
+  void SetTimeScale(int scale);
   long receptive_field() const;
   int in_channels() const { return _in_channels; }
   int out_channels() const { return _out_channels; }
@@ -375,6 +425,10 @@ public:
   void process(Eigen::MatrixXf& work, int num_frames);
 
   const Eigen::MatrixXf& get_last_output() const { return _convs.back().GetOutput(); }
+
+  bool HasCachedPrewarmState() const;
+  void PrewarmFromCache();
+  void CacheStateAsPrewarmed();
 
 private:
   std::vector<nam::Conv1D> _convs;

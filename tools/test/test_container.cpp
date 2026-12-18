@@ -240,6 +240,20 @@ void test_container_boundary_values()
     assert(std::isfinite(output[i]));
 }
 
+void test_container_slimmable_breakpoints()
+{
+  CountingDSP* small = nullptr;
+  CountingDSP* large = nullptr;
+  auto dsp = build_counting_container(small, large);
+
+  auto* slimmable = dynamic_cast<nam::SlimmableModel*>(dsp.get());
+  assert(slimmable != nullptr);
+
+  const auto breakpoints = slimmable->GetSlimmableSizeBreakpoints();
+  assert(breakpoints.size() == 1);
+  assert(breakpoints[0] == 0.5);
+}
+
 void test_container_empty_submodels_throws()
 {
   nlohmann::json j;
@@ -380,7 +394,7 @@ void test_container_default_is_max_size()
   NAM_SAMPLE* out_ptr;
 
   // Ensure both predictions start from identical model state.
-  dsp->ResetAndPrewarm(sample_rate, buffer_size);
+  dsp->Reset(sample_rate, buffer_size);
   // Process with default (should be max size)
   out_ptr = out_default.data();
   dsp->process(&in_ptr, &out_ptr, buffer_size);
@@ -389,7 +403,7 @@ void test_container_default_is_max_size()
   auto* slimmable = dynamic_cast<nam::SlimmableModel*>(dsp.get());
   assert(slimmable != nullptr);
   slimmable->SetSlimmableSize(1.0);
-  dsp->ResetAndPrewarm(sample_rate, buffer_size);
+  dsp->Reset(sample_rate, buffer_size);
   out_ptr = out_max.data();
   dsp->process(&in_ptr, &out_ptr, buffer_size);
 

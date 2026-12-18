@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -106,7 +108,16 @@ int main(int argc, char* argv[])
   const char* outputPath = (positionalArgs.size() >= 4) ? positionalArgs[3] : "output.wav";
 
   std::cerr << "Loading model [" << modelPath << "]\n";
-  auto model = nam::get_dsp(std::filesystem::path(modelPath));
+  std::unique_ptr<nam::DSP> model;
+  try
+  {
+    model = nam::get_dsp(std::filesystem::path(modelPath));
+  }
+  catch (const std::exception& e)
+  {
+    std::cerr << "Failed to load model: " << e.what() << "\n";
+    return 1;
+  }
   if (!model)
   {
     std::cerr << "Failed to load model\n";

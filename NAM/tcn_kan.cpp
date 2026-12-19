@@ -590,10 +590,16 @@ void nam::tcnkan::PlanarRingConv::WriteInput(const float* input, const int in_st
 void nam::tcnkan::PlanarRingConv::ProcessRange(float* output, const int out_stride, const int begin,
                                                const int num_frames)
 {
-  // Mirror Conv1D::ProcessRange's general accumulation: zero the output, then
-  // for each tap k add sum_i w[k,o,i] * in[i, f - lookback_k]; bias added last.
-  // The ring is read-only here (WriteInput ran for all frames), so disjoint
+  // Mirror Conv1D::ProcessRange's general accumulation: for each tap k add
+  // sum_i w[k,o,i] * in[i, f - lookback_k]; bias added last. The ring is
+  // read-only here (WriteInput ran for all frames), so disjoint
   // [begin, begin + num_frames) output ranges are race-free.
+  //
+  // The first tap (k=0, i=0) ASSIGNS the output instead of zeroing then
+  // read-modify-writing it: fma(w, in, 0) == w * in bitwise, and the (k, i)
+  // accumulation order is unchanged, so results are bitwise-identical. This
+  // drops the separate zeroing pass (a win that scales with small buffers,
+  // where the zeroing is a larger fraction of the conv).
   const int C_out = mOutChannels;
   const int C_in = mInChannels;
   const int K = mKernelSize;
@@ -601,11 +607,43 @@ void nam::tcnkan::PlanarRingConv::ProcessRange(float* output, const int out_stri
   const float* NAM_RESTRICT storage = mStorage.data();
   const float* NAM_RESTRICT weight = mWeight.data();
 
-  for (int o = 0; o < C_out; o++)
+  if (K > 0 && C_in > 0)
   {
-    float* NAM_RESTRICT out_row = output + (size_t)o * out_stride + begin;
-    for (int f = 0; f < num_frames; f++)
-      out_row[f] = 0.0f;
+    // First tap k=0 has lookback dil*(K-1); i=0 column.
+    const long lookback0 = dil * (long)(K - 1);
+    const float* NAM_RESTRICT tap_base0 = storage + mWritePos + (long)begin - lookback0;
+    for (int o = 0; o < C_out; o++)
+    {
+      float* NAM_RESTRICT out_row = output + (size_t)o * out_stride + begin;
+      const float w = weight[(size_t)o * C_in]; // w[0, o, 0]
+      const float* NAM_RESTRICT in_row = tap_base0;
+#if defined(_M_X64) || defined(__x86_64__)
+      if (g_kan_avx2)
+      {
+        const __m256 vw = _mm256_set1_ps(w);
+        int f = 0;
+        for (; f + 8 <= num_frames; f += 8)
+          _mm256_storeu_ps(out_row + f, _mm256_mul_ps(vw, _mm256_loadu_ps(in_row + f)));
+        for (; f < num_frames; f++)
+          out_row[f] = w * in_row[f];
+      }
+      else
+#endif
+      {
+        for (int f = 0; f < num_frames; f++)
+          out_row[f] = w * in_row[f];
+      }
+    }
+  }
+  else
+  {
+    // Degenerate (no taps / no input channels): zero the output.
+    for (int o = 0; o < C_out; o++)
+    {
+      float* NAM_RESTRICT out_row = output + (size_t)o * out_stride + begin;
+      for (int f = 0; f < num_frames; f++)
+        out_row[f] = 0.0f;
+    }
   }
 
   for (int k = 0; k < K; k++)
@@ -617,7 +655,9 @@ void nam::tcnkan::PlanarRingConv::ProcessRange(float* output, const int out_stri
     {
       float* NAM_RESTRICT out_row = output + (size_t)o * out_stride + begin;
       const float* NAM_RESTRICT wrow = weight + ((size_t)k * C_out + o) * C_in;
-      for (int i = 0; i < C_in; i++)
+      // (k=0, i=0) was assigned by the first-tap peel above; skip it here.
+      const int i_start = (k == 0) ? 1 : 0;
+      for (int i = i_start; i < C_in; i++)
       {
         const float w = wrow[i];
         const float* NAM_RESTRICT in_row = tap_base + (size_t)i * mStorageCols;

@@ -462,11 +462,17 @@ void nam::tcnkan::PlanarPointwise::Process(const float* input, const int in_stri
         const __m256 vw = _mm256_set1_ps(w);
         f = 0;
         for (; f + 8 <= num_frames; f += 8)
+          // FMA: fused multiply-add (one rounding) -- fewer uops than mul+add.
           _mm256_storeu_ps(out_row + f,
-                           _mm256_add_ps(_mm256_mul_ps(vw, _mm256_loadu_ps(in_row + f)),
-                                         _mm256_loadu_ps(out_row + f)));
+                           _mm256_fmadd_ps(vw, _mm256_loadu_ps(in_row + f),
+                                           _mm256_loadu_ps(out_row + f)));
+        // Scalar tail uses the same fused op (vfmaddss) for bitwise agreement.
         for (; f < num_frames; f++)
-          out_row[f] += w * in_row[f];
+        {
+          const __m128 t = _mm_fmadd_ps(_mm_set1_ps(w), _mm_set1_ps(in_row[f]),
+                                        _mm_load_ss(out_row + f));
+          _mm_store_ss(out_row + f, t);
+        }
       }
     }
     else
@@ -618,10 +624,17 @@ void nam::tcnkan::PlanarRingConv::ProcessRange(float* output, const int out_stri
           {
             const __m256 o = _mm256_loadu_ps(out_row + f);
             const __m256 v = _mm256_loadu_ps(in_row + f);
-            _mm256_storeu_ps(out_row + f, _mm256_add_ps(_mm256_mul_ps(vw, v), o));
+            // FMA: fused multiply-add (one rounding) -- fewer uops than mul+add.
+            _mm256_storeu_ps(out_row + f, _mm256_fmadd_ps(vw, v, o));
           }
+          // Scalar tail uses the same fused op (vfmaddss) so body and tail agree
+          // bitwise at any buffer size.
           for (; f < num_frames; f++)
-            out_row[f] += w * in_row[f];
+          {
+            const __m128 t = _mm_fmadd_ps(_mm_set1_ps(w), _mm_set1_ps(in_row[f]),
+                                          _mm_load_ss(out_row + f));
+            _mm_store_ss(out_row + f, t);
+          }
         }
         else
 #endif

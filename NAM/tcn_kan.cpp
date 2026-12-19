@@ -58,6 +58,47 @@ int TCNKANFrameOMPThreads()
 } // namespace
 #endif
 
+// AVX2 runtime dispatch for the planar conv / pointwise inner loops. MSVC
+// emits _mm256 intrinsics on x64 without /arch:AVX2; the cpuid guard below
+// keeps non-AVX2 CPUs on the scalar path (no SIGILL). Mirrors a2_simd's
+// DetectAVX2. mul+add (not FMA) keeps the vector body bitwise-identical to the
+// scalar tail and to the sequential path, so chunked OpenMP stays bitwise.
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+namespace
+{
+inline bool DetectAVX2() noexcept
+{
+#if defined(_MSC_VER)
+  int r[4]{};
+  __cpuid(r, 0);
+  if (r[0] < 7)
+    return false;
+  __cpuidex(r, 1, 0);
+  const unsigned ecx = static_cast<unsigned>(r[2]);
+  if ((ecx & ((1u << 12) | (1u << 27) | (1u << 28))) != ((1u << 12) | (1u << 27) | (1u << 28)))
+    return false;
+  if ((_xgetbv(0) & 6) != 6)
+    return false;
+  __cpuidex(r, 7, 0);
+  return (static_cast<unsigned>(r[1]) & (1u << 5)) != 0;
+#else
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("avx2");
+#endif
+}
+const bool g_kan_avx2 = DetectAVX2();
+} // namespace
+#else
+namespace
+{
+const bool g_kan_avx2 = false;
+}
+#endif
+
 namespace nam
 {
 namespace tcnkan
@@ -341,14 +382,41 @@ void nam::tcnkan::PlanarPointwise::Process(const float* input, const int in_stri
     // First input channel assigns (no leading +0), matching the specialized
     // Conv1x1 paths; remaining channels accumulate.
     const float* NAM_RESTRICT in_row0 = input + begin;
-    for (int f = 0; f < num_frames; f++)
-      out_row[f] = wrow[0] * in_row0[f];
-    for (int i = 1; i < mInChannels; i++)
+#if defined(_M_X64) || defined(__x86_64__)
+    if (g_kan_avx2)
     {
-      const float w = wrow[i];
-      const float* NAM_RESTRICT in_row = input + (size_t)i * in_stride + begin;
+      const __m256 vw0 = _mm256_set1_ps(wrow[0]);
+      int f = 0;
+      for (; f + 8 <= num_frames; f += 8)
+        _mm256_storeu_ps(out_row + f, _mm256_mul_ps(vw0, _mm256_loadu_ps(in_row0 + f)));
+      for (; f < num_frames; f++)
+        out_row[f] = wrow[0] * in_row0[f];
+      for (int i = 1; i < mInChannels; i++)
+      {
+        const float w = wrow[i];
+        const float* NAM_RESTRICT in_row = input + (size_t)i * in_stride + begin;
+        const __m256 vw = _mm256_set1_ps(w);
+        f = 0;
+        for (; f + 8 <= num_frames; f += 8)
+          _mm256_storeu_ps(out_row + f,
+                           _mm256_add_ps(_mm256_mul_ps(vw, _mm256_loadu_ps(in_row + f)),
+                                         _mm256_loadu_ps(out_row + f)));
+        for (; f < num_frames; f++)
+          out_row[f] += w * in_row[f];
+      }
+    }
+    else
+#endif
+    {
       for (int f = 0; f < num_frames; f++)
-        out_row[f] += w * in_row[f];
+        out_row[f] = wrow[0] * in_row0[f];
+      for (int i = 1; i < mInChannels; i++)
+      {
+        const float w = wrow[i];
+        const float* NAM_RESTRICT in_row = input + (size_t)i * in_stride + begin;
+        for (int f = 0; f < num_frames; f++)
+          out_row[f] += w * in_row[f];
+      }
     }
     if (mDoBias)
     {
@@ -477,8 +545,26 @@ void nam::tcnkan::PlanarRingConv::ProcessRange(float* output, const int out_stri
       {
         const float w = wrow[i];
         const float* NAM_RESTRICT in_row = tap_base + (size_t)i * mStorageCols;
-        for (int f = 0; f < num_frames; f++)
-          out_row[f] += w * in_row[f];
+#if defined(_M_X64) || defined(__x86_64__)
+        if (g_kan_avx2)
+        {
+          const __m256 vw = _mm256_set1_ps(w);
+          int f = 0;
+          for (; f + 8 <= num_frames; f += 8)
+          {
+            const __m256 o = _mm256_loadu_ps(out_row + f);
+            const __m256 v = _mm256_loadu_ps(in_row + f);
+            _mm256_storeu_ps(out_row + f, _mm256_add_ps(_mm256_mul_ps(vw, v), o));
+          }
+          for (; f < num_frames; f++)
+            out_row[f] += w * in_row[f];
+        }
+        else
+#endif
+        {
+          for (int f = 0; f < num_frames; f++)
+            out_row[f] += w * in_row[f];
+        }
       }
     }
   }

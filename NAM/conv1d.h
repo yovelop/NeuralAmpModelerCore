@@ -82,6 +82,27 @@ public:
   /// \param num_frames Number of frames to process
   void Process(const Eigen::MatrixXf& input, const int num_frames);
 
+  /// \brief Chunked processing phase 1: write input columns into the ring
+  /// buffer without computing. Used to split Process into a write phase
+  /// (all frames) and a read phase (parallel over frame chunks).
+  /// \param input Input matrix (channels x num_frames)
+  /// \param num_frames Number of frames to write
+  void WriteInput(const Eigen::MatrixXf& input, const int num_frames);
+
+  /// \brief Chunked processing phase 2: compute output columns
+  /// [begin, begin + num_frames) from the ring buffer. The ring is read-only
+  /// here, so concurrent calls over disjoint column ranges are race-free.
+  /// Requires WriteInput to have written all frames first; the ring must not
+  /// be advanced until every ProcessRange call has completed. Mirrors the
+  /// general accumulation of Process (same math, same results).
+  /// \param begin First output column
+  /// \param num_frames Number of columns to compute
+  void ProcessRange(const int begin, const int num_frames);
+
+  /// \brief Chunked processing phase 3: advance the ring buffer write pointer.
+  /// \param num_frames Number of frames to advance
+  void AdvanceInput(const int num_frames);
+
   /// \brief Process from input to output (legacy method, kept for compatibility)
   ///
   /// Rightmost indices of input go from i_start for ncols,

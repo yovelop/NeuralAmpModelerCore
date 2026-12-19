@@ -468,6 +468,16 @@ Eigen::MatrixXf nam::Conv1x1::process(const Eigen::MatrixXf& input, const int nu
 
 void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, const int num_frames)
 {
+  process_impl(input, 0, num_frames);
+}
+
+void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, const int begin, const int num_frames)
+{
+  process_impl(input, begin, num_frames);
+}
+
+void nam::Conv1x1::process_impl(const Eigen::Ref<const Eigen::MatrixXf>& input, const int begin, const int num_frames)
+{
   assert(num_frames <= _output.cols());
 #ifdef NAM_USE_INLINE_GEMM
   bool bias_fused = false;
@@ -477,7 +487,8 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
   {
     // Depthwise convolution: efficient element-wise multiplication
     // Each channel is scaled by its corresponding weight
-    _output.leftCols(num_frames).noalias() = this->_depthwise_weight.asDiagonal() * input.leftCols(num_frames);
+    _output.middleCols(begin, num_frames).noalias() =
+      this->_depthwise_weight.asDiagonal() * input.leftCols(num_frames);
   }
   else
   {
@@ -488,7 +499,9 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
     const int in_ch = (int)get_in_channels();
     const float* NAM_RESTRICT input_ptr = input.data();
     const float* NAM_RESTRICT weight_ptr = this->_weight.data();
-    float* NAM_RESTRICT output_ptr = _output.data();
+    // Chunked range support: output columns [begin, begin + num_frames) start
+    // at data() + begin * out_ch (column-major storage).
+    float* NAM_RESTRICT output_ptr = _output.data() + (size_t)begin * out_ch;
     // Use outerStride() instead of in_ch to correctly handle non-contiguous
     // block expressions (e.g. topRows()) where outerStride > rows
     const int in_stride = (int)input.outerStride();
@@ -802,7 +815,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
     }
 #else
     // Single GEMM for all cases - block-diagonal zero structure handles grouping
-    _output.leftCols(num_frames).noalias() = this->_weight * input.leftCols(num_frames);
+    _output.middleCols(begin, num_frames).noalias() = this->_weight * input.leftCols(num_frames);
 #endif
   }
 
@@ -812,7 +825,8 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
     if (!bias_fused)
     {
       const int out_ch = (int)get_out_channels();
-      float* NAM_RESTRICT output_ptr = _output.data();
+      // Chunked range support: see the main output_ptr offset above.
+      float* NAM_RESTRICT output_ptr = _output.data() + (size_t)begin * out_ch;
       const float* NAM_RESTRICT bias_ptr = this->_bias.data();
 
       // Specialized paths for common small channel counts
@@ -863,7 +877,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
       }
     } // !bias_fused
 #else
-    _output.leftCols(num_frames).colwise() += this->_bias;
+    _output.middleCols(begin, num_frames).colwise() += this->_bias;
 #endif
   }
   // Existing fast/fused base convolution stays intact. Add only the delta.
@@ -881,7 +895,7 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
           else for (int i = 0; i < in_ch; ++i)
             d += _ramp_weight(o, i) * input(i, f);
         }
-        _output(o, f) += alpha[f] * d;
+        _output(o, begin + f) += alpha[f] * d;
       }
   }
 }

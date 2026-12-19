@@ -87,6 +87,14 @@ public:
   /// \param num_frames Number of frames (columns) to process
   void apply(Eigen::MatrixXf& x, const int num_frames) const;
 
+  /// \brief Range variant of apply(): process columns [begin, begin + num_frames)
+  /// in place. Disjoint column ranges make concurrent calls race-free (the
+  /// spline table is read-only).
+  /// \param x Matrix (channels x >= begin + num_frames); processed in place
+  /// \param begin First column to process
+  /// \param num_frames Number of frames (columns) to process
+  void applyRange(Eigen::MatrixXf& x, const int begin, const int num_frames) const;
+
   int get_channels() const { return mChannels; }
   int get_n_basis() const { return mNBasis; }
 
@@ -163,6 +171,22 @@ public:
   ///        accumulator for the post-activation output (A2_LiteOnly head path)
   void Process(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond, const int num_frames,
                Eigen::MatrixXf* post_acc);
+
+  /// \brief Chunked processing (OpenMP): phase 1, write the stream into the
+  /// block conv's ring buffer for all frames. Must be called before the
+  /// ProcessChunk calls and before AdvanceHistory.
+  void WriteHistory(Eigen::MatrixXf& stream, const int num_frames);
+
+  /// \brief Chunked processing (OpenMP): phase 2, process output columns
+  /// [begin, begin + num_frames) only. Requires WriteHistory for all frames
+  /// first; concurrent calls over disjoint ranges are race-free (the conv
+  /// ring is read-only here). Updates the stream columns in place.
+  void ProcessChunk(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond, const int begin, const int num_frames,
+                    Eigen::MatrixXf* post_acc);
+
+  /// \brief Chunked processing (OpenMP): phase 3, advance the block conv's
+  /// ring write pointer after all ProcessChunk calls completed.
+  void AdvanceHistory(const int num_frames);
 
   /// \brief Prewarm step: fill history with the steady-state column and
   /// advance one frame. Used by TCNKAN::prewarm.

@@ -371,6 +371,15 @@ public:
   /// \param num_frames Number of frames to process
   void process_(const Eigen::Ref<const Eigen::MatrixXf>& input, const int num_frames);
 
+  /// \brief Range variant of process_: process input columns [begin, begin +
+  /// num_frames) (pass the input chunk as a block expression) and store the
+  /// output at _output columns [begin, begin + num_frames). Disjoint column
+  /// ranges make concurrent calls race-free (chunked OpenMP processing).
+  /// \param input Input matrix or block expression (channels x num_frames)
+  /// \param begin First output column
+  /// \param num_frames Number of frames to process
+  void process_(const Eigen::Ref<const Eigen::MatrixXf>& input, const int begin, const int num_frames);
+
   long get_out_channels() const;
   long get_in_channels() const;
 
@@ -393,6 +402,10 @@ protected:
 private:
   Eigen::MatrixXf _output;
   bool _do_bias;
+
+  /// \brief Shared implementation of process_, writing output columns
+  /// [begin, begin + num_frames). begin=0 reproduces the original behavior.
+  void process_impl(const Eigen::Ref<const Eigen::MatrixXf>& input, const int begin, const int num_frames);
 };
 
 // Utilities ==================================================================

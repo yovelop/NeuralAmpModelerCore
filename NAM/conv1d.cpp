@@ -852,6 +852,118 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
   _input_buffer.Advance(num_frames);
 }
 
+void Conv1D::WriteInput(const Eigen::MatrixXf& input, const int num_frames)
+{
+  _input_buffer.Write(input, num_frames);
+}
+
+void Conv1D::AdvanceInput(const int num_frames)
+{
+  _input_buffer.Advance(num_frames);
+}
+
+void Conv1D::ProcessRange(const int begin, const int num_frames)
+{
+  // Range variant of Process's compute phase (without Write/Advance):
+  // computes output columns [begin, begin + num_frames) from the ring buffer.
+  //
+  // Chunked-processing contract (see TCNKAN::_run): WriteInput must have been
+  // called for ALL frames first, so every ring column this call reads is
+  // either pre-existing history or already-written input; the ring is then
+  // read-only and disjoint output ranges make concurrent calls race-free.
+  //
+  // Mirrors Process's general (non-fused) accumulation so results match:
+  //   - 3x3 uses the same fully-unrolled math as the general inline GEMM path
+  //   - other shapes fall back to the same Eigen accumulation as Process
+  //   - bias is added per column exactly like Process
+  // The tap lookback shifts by -begin so Read() lands on the chunk's frames:
+  //   read_pos = _write_pos - (lookback - begin) = _write_pos + begin - lookback.
+  const size_t kernel_size = this->_is_depthwise ? this->_depthwise_weight.size() : this->_weight.size();
+  const int out_ch = (int)get_out_channels();
+  const int in_ch = (int)get_in_channels();
+  const long dil = this->_dilation;
+
+  if (this->_is_depthwise)
+  {
+    _output.middleCols(begin, num_frames).setZero();
+    for (size_t k = 0; k < kernel_size; k++)
+    {
+      const long lookback = dil * (long)(kernel_size - 1 - k);
+      auto input_block = _input_buffer.Read(num_frames, lookback - begin);
+      _output.middleCols(begin, num_frames).noalias() += this->_depthwise_weight[k].asDiagonal() * input_block;
+    }
+  }
+  else
+  {
+    _output.middleCols(begin, num_frames).setZero();
+    for (size_t k = 0; k < kernel_size; k++)
+    {
+      const long lookback = dil * (long)(kernel_size - 1 - k);
+      auto input_block = _input_buffer.Read(num_frames, lookback - begin);
+
+      const float* NAM_RESTRICT input_ptr = input_block.data();
+      float* NAM_RESTRICT output_ptr = _output.data() + (size_t)begin * out_ch;
+
+      if (out_ch == 3 && in_ch == 3)
+      {
+        // Mirror the general inline GEMM 3x3 unrolled math exactly.
+        const float* NAM_RESTRICT weight_ptr = this->_weight[k].data();
+        const float w00 = weight_ptr[0], w10 = weight_ptr[1], w20 = weight_ptr[2];
+        const float w01 = weight_ptr[3], w11 = weight_ptr[4], w21 = weight_ptr[5];
+        const float w02 = weight_ptr[6], w12 = weight_ptr[7], w22 = weight_ptr[8];
+        for (int f = 0; f < num_frames; f++)
+        {
+          const int off = f * 3;
+          const float i0 = input_ptr[off];
+          const float i1 = input_ptr[off + 1];
+          const float i2 = input_ptr[off + 2];
+          output_ptr[off] += w00 * i0 + w01 * i1 + w02 * i2;
+          output_ptr[off + 1] += w10 * i0 + w11 * i1 + w12 * i2;
+          output_ptr[off + 2] += w20 * i0 + w21 * i1 + w22 * i2;
+        }
+      }
+      else
+      {
+        // Same Eigen accumulation as Process's general fallback.
+        _output.middleCols(begin, num_frames).noalias() += this->_weight[k] * input_block;
+      }
+    }
+
+    if (this->_bias.size() > 0)
+      _output.middleCols(begin, num_frames).colwise() += this->_bias;
+  }
+
+  // Conditioned-kernel delta (kernel_weight_smoothing), same as Process.
+  const float* alpha = kernel_weight_smoothing::block_alphas;
+  if (alpha && _ramp_weight_changed)
+  {
+    for (size_t k = 0; k < kernel_size; k++)
+    {
+      const long lookback = dil * (long)(kernel_size - 1 - k);
+      const auto history = _input_buffer.Read(num_frames, lookback - begin);
+      for (int f = 0; f < num_frames; f++)
+      {
+        for (int o = 0; o < out_ch; o++)
+        {
+          float d = 0.f;
+          if (_is_depthwise)
+            d = _ramp_depthwise_weight[k](o) * history(o, f);
+          else
+            for (int i = 0; i < in_ch; i++)
+              d += _ramp_weight[k](o, i) * history(i, f);
+          _output(o, begin + f) += alpha[f] * d;
+        }
+      }
+    }
+  }
+  if (alpha && _ramp_bias_changed)
+  {
+    for (int f = 0; f < num_frames; f++)
+      for (int o = 0; o < out_ch; o++)
+        _output(o, begin + f) += alpha[f] * _ramp_bias(o);
+  }
+}
+
 void Conv1D::process_(const Eigen::MatrixXf& input, Eigen::MatrixXf& output, const long i_start, const long ncols,
                       const long j_start) const
 {

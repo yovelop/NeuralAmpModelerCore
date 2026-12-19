@@ -2,10 +2,61 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <thread>
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #include "registry.h"
+
+#if defined(_OPENMP)
+namespace
+{
+/// \brief Minimum frames per chunk for TCNKAN OpenMP frame parallelism.
+constexpr int kTCNKANMinChunk = 256;
+
+/// \brief Minimum total frames before OpenMP frame parallelism kicks in.
+constexpr int kTCNKANMinFrames = 512;
+
+int TCNKANEnvInt(const char* name, const int defaultValue)
+{
+  const char* v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0')
+    return defaultValue;
+  char* end = nullptr;
+  const long parsed = std::strtol(v, &end, 10);
+  if (end == v || *end != '\0' || parsed <= 0)
+    return defaultValue;
+  return (int)parsed;
+}
+
+/// \brief Whether TCNKAN frame parallelism is enabled for this call.
+///
+/// Default ON (the KAN model benefits from multicore); set
+/// NAM_TCNKAN_FRAME_OMP=0 to force the sequential path.
+bool TCNKANFrameOMPEnabled(const int num_frames)
+{
+  const char* v = std::getenv("NAM_TCNKAN_FRAME_OMP");
+  bool enabled = true;
+  if (v != nullptr && v[0] != '\0')
+    enabled = !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+  return enabled && num_frames >= kTCNKANMinFrames;
+}
+
+int TCNKANFrameOMPThreads()
+{
+  const int envThreads = TCNKANEnvInt("NAM_TCNKAN_FRAME_OMP_THREADS", 0);
+  if (envThreads > 0)
+    return std::min(envThreads, 64);
+  const unsigned hw = std::thread::hardware_concurrency();
+  return hw > 0 ? (int)hw : 4;
+}
+} // namespace
+#endif
 
 namespace nam
 {
@@ -163,6 +214,11 @@ void nam::tcnkan::KANSpline::build_table()
 
 void nam::tcnkan::KANSpline::apply(Eigen::MatrixXf& x, const int num_frames) const
 {
+  applyRange(x, 0, num_frames);
+}
+
+void nam::tcnkan::KANSpline::applyRange(Eigen::MatrixXf& x, const int begin, const int num_frames) const
+{
   const float t_min = mParams.t_min;
   const float t_max = mParams.t_max;
   const float t_clamp = t_max - kEpsClamp;
@@ -182,7 +238,7 @@ void nam::tcnkan::KANSpline::apply(Eigen::MatrixXf& x, const int num_frames) con
   // clamped index maps into [t_min, t_max - eps] -> lo in [0, kTableSize-1].
   for (int f = 0; f < num_frames; f++)
   {
-    float* NAM_RESTRICT frame = x.data() + (size_t)f * mChannels;
+    float* NAM_RESTRICT frame = x.data() + (size_t)(begin + f) * mChannels;
     for (int c = 0; c < mChannels; c++)
     {
       const float v = frame[c];
@@ -313,6 +369,52 @@ void nam::tcnkan::TCNKANBlock::Process(Eigen::MatrixXf& stream, const Eigen::Mat
   stream.leftCols(num_frames).noalias() += proj->GetOutput().leftCols(num_frames);
 }
 
+void nam::tcnkan::TCNKANBlock::WriteHistory(Eigen::MatrixXf& stream, const int num_frames)
+{
+  conv.WriteInput(stream, num_frames);
+}
+
+void nam::tcnkan::TCNKANBlock::AdvanceHistory(const int num_frames)
+{
+  conv.AdvanceInput(num_frames);
+}
+
+void nam::tcnkan::TCNKANBlock::ProcessChunk(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond, const int begin,
+                                            const int num_frames, Eigen::MatrixXf* post_acc)
+{
+  // Same math as Process, restricted to columns [begin, begin + num_frames).
+  // Contract: WriteHistory must have written all frames first, so the conv
+  // ring is read-only here; every write below targets disjoint columns, which
+  // makes concurrent calls over disjoint ranges race-free.
+  conv.ProcessRange(begin, num_frames);
+  mScratch.middleCols(begin, num_frames) = conv.GetOutput().middleCols(begin, num_frames);
+
+  // Optional right-aligned 1x1 mix of the conditioning signal.
+  if (input_mixer.has_value())
+  {
+    input_mixer->process_(cond.middleCols(begin, num_frames), begin, num_frames);
+    mScratch.middleCols(begin, num_frames) += input_mixer->GetOutput().middleCols(begin, num_frames);
+  }
+
+  // BatchNorm (frozen running stats: affine transform).
+  if (mUseNorm)
+  {
+    for (int f = begin; f < begin + num_frames; f++)
+      mScratch.col(f) = mScratch.col(f).cwiseProduct(mBnScale) + mBnLoc;
+  }
+
+  // Spline activation.
+  spline.applyRange(mScratch, begin, num_frames);
+
+  // Head accumulation: post-activation output feeds the accumulate head.
+  if (post_acc != nullptr)
+    post_acc->middleCols(begin, num_frames).noalias() += mScratch.middleCols(begin, num_frames);
+
+  // 1x1 projection, then right-aligned residual add (same frame alignment).
+  proj->process_(mScratch.middleCols(begin, num_frames), begin, num_frames);
+  stream.middleCols(begin, num_frames).noalias() += proj->GetOutput().middleCols(begin, num_frames);
+}
+
 void nam::tcnkan::TCNKANBlock::PrewarmStep(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond,
                                            Eigen::MatrixXf* post_acc)
 {
@@ -408,6 +510,54 @@ void nam::tcnkan::TCNKAN::_run(const Eigen::MatrixXf& cond, const int num_frames
 
   if (mHeadAccumulate)
     mHeadAcc.leftCols(num_frames).setZero();
+
+#if defined(_OPENMP)
+  // Frame-parallel path: the blocks are sequential (residual dependency), but
+  // within a block the frames are independent given the ring history. Split
+  // each block into three phases so chunks race-free:
+  //   1. WriteHistory: write the whole stream into the block conv ring.
+  //   2. ProcessChunk: parallel over disjoint frame ranges; the ring is
+  //      read-only here and every output write targets disjoint columns.
+  //   3. AdvanceHistory: move the ring write pointer.
+  if (TCNKANFrameOMPEnabled(num_frames) && !mBlocks.empty())
+  {
+    const int maxThreads = TCNKANFrameOMPThreads();
+    const int wantedChunks = std::max(1, (num_frames + kTCNKANMinChunk - 1) / kTCNKANMinChunk);
+    const int chunks = std::max(1, std::min(maxThreads, wantedChunks));
+    if (chunks >= 2)
+    {
+      omp_set_dynamic(0);
+      omp_set_num_threads(chunks);
+      // Explicit frame-chunk parallelism; keep Eigen's own pool at 1 thread
+      // to avoid nested oversubscription (same policy as a2_fast).
+      Eigen::setNbThreads(1);
+
+      const int chunk_len = (num_frames + chunks - 1) / chunks;
+      Eigen::MatrixXf* post_acc = mHeadAccumulate ? &mHeadAcc : nullptr;
+      for (auto& block : mBlocks)
+      {
+        block.WriteHistory(mStream, num_frames);
+        #pragma omp parallel for schedule(static)
+        for (int c = 0; c < chunks; c++)
+        {
+          const int begin = c * chunk_len;
+          const int len = std::min(chunk_len, num_frames - begin);
+          if (len > 0)
+            block.ProcessChunk(mStream, cond, begin, len, post_acc);
+        }
+        block.AdvanceHistory(num_frames);
+      }
+
+      const Eigen::MatrixXf& head_input = mHeadAccumulate ? mHeadAcc : mStream;
+      mOutputConv.Process(head_input, num_frames);
+
+      const float head_scale = (float)mHeadScale;
+      for (int s = 0; s < num_frames; s++)
+        output[s] = (NAM_SAMPLE)(head_scale * mOutputConv.GetOutput()(0, s));
+      return;
+    }
+  }
+#endif
 
   for (auto& block : mBlocks)
     block.Process(mStream, cond, num_frames, mHeadAccumulate ? &mHeadAcc : nullptr);

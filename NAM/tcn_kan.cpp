@@ -333,7 +333,6 @@ void nam::tcnkan::KANSpline::applyPlanar(float* x, const int stride, const int b
       const __m256 v_inv_span = _mm256_set1_ps(inv_span);
       const __m256 v_scale_idx = _mm256_set1_ps(scale_idx);
       const __m256 v_tmin = _mm256_set1_ps(t_min);
-      const __m256 v_one = _mm256_set1_ps(1.0f);
       const __m256 v_bw = _mm256_set1_ps(bw);
       const __m256i v_zero = _mm256_setzero_si256();
       const __m256i v_top = _mm256_set1_epi32(kTableSize - 1);
@@ -341,8 +340,11 @@ void nam::tcnkan::KANSpline::applyPlanar(float* x, const int stride, const int b
       for (; f + 8 <= num_frames; f += 8)
       {
         const __m256 v = _mm256_loadu_ps(row + f);
-        const __m256 in_grid = _mm256_and_ps(_mm256_and_ps(
-            _mm256_cmp_ps(v, v_min, _CMP_GE_OQ), _mm256_cmp_ps(v, v_max, _CMP_LE_OQ)), v_one);
+        // In-grid mask (all-ones where t_min <= v <= t_max); blendv selects the
+        // lerp inside the grid and the linear extrapolation outside, in one op
+        // (bitwise-identical to the scalar select: in_grid is exactly 0 or 1).
+        const __m256 mask = _mm256_and_ps(_mm256_cmp_ps(v, v_min, _CMP_GE_OQ),
+                                          _mm256_cmp_ps(v, v_max, _CMP_LE_OQ));
         const __m256 xc = _mm256_min_ps(_mm256_max_ps(v, v_min), v_clamp);
         // Two-mult order ((xc-t_min)*inv_span)*scale_idx matches the scalar tail
         // bitwise, so body and tail agree frame-for-frame (OMP bitwise safety).
@@ -356,8 +358,7 @@ void nam::tcnkan::KANSpline::applyPlanar(float* x, const int stride, const int b
         const __m256 b = _mm256_i32gather_ps(trow, _mm256_add_epi32(lo_i, _mm256_set1_epi32(1)), 4);
         const __m256 lerp = _mm256_add_ps(a, _mm256_mul_ps(frac, _mm256_sub_ps(b, a)));
         const __m256 extrap = _mm256_mul_ps(v_bw, v);
-        const __m256 res = _mm256_add_ps(
-            _mm256_mul_ps(in_grid, lerp), _mm256_mul_ps(_mm256_sub_ps(v_one, in_grid), extrap));
+        const __m256 res = _mm256_blendv_ps(extrap, lerp, mask);
         _mm256_storeu_ps(row + f, res);
       }
       for (; f < num_frames; f++)

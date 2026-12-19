@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -320,22 +321,85 @@ void nam::tcnkan::KANSpline::applyPlanar(float* x, const int stride, const int b
     float* NAM_RESTRICT row = x + (size_t)c * stride + begin;
     const float* NAM_RESTRICT trow = table + (size_t)c * kTableSize;
     const float bw = base[c];
-    for (int f = 0; f < num_frames; f++)
+#if defined(_M_X64) || defined(__x86_64__)
+    if (g_kan_avx2)
     {
-      const float v = row[f];
-      const float in_grid = (v >= t_min && v <= t_max) ? 1.0f : 0.0f;
-      const float xc = std::min(std::max(v, t_min), t_clamp);
-      const float idx_f = (xc - t_min) * inv_span * scale_idx;
-      int lo = (int)idx_f;
-      if (lo < 0)
-        lo = 0;
-      else if (lo > kTableSize - 1)
-        lo = kTableSize - 1;
-      const int hi = (lo < kTableSize - 1) ? lo + 1 : kTableSize - 1;
-      const float frac = idx_f - (float)lo;
-      const float lerp = (1.0f - frac) * trow[lo] + frac * trow[hi];
-      const float extrap = bw * v;
-      row[f] = in_grid * lerp + (1.0f - in_grid) * extrap;
+      // Vectorize the index math + lerp across 8 frames; the table gathers are
+      // the only scalar-indexed access. lo <= kTableSize-2 always, so lo+1 is
+      // in-bounds and both gathers stay in the (L1-resident) table row.
+      const __m256 v_min = _mm256_set1_ps(t_min);
+      const __m256 v_max = _mm256_set1_ps(t_max);
+      const __m256 v_clamp = _mm256_set1_ps(t_clamp);
+      const __m256 v_inv_span = _mm256_set1_ps(inv_span);
+      const __m256 v_scale_idx = _mm256_set1_ps(scale_idx);
+      const __m256 v_tmin = _mm256_set1_ps(t_min);
+      const __m256 v_one = _mm256_set1_ps(1.0f);
+      const __m256 v_bw = _mm256_set1_ps(bw);
+      const __m256i v_zero = _mm256_setzero_si256();
+      const __m256i v_top = _mm256_set1_epi32(kTableSize - 1);
+      int f = 0;
+      for (; f + 8 <= num_frames; f += 8)
+      {
+        const __m256 v = _mm256_loadu_ps(row + f);
+        const __m256 in_grid = _mm256_and_ps(_mm256_and_ps(
+            _mm256_cmp_ps(v, v_min, _CMP_GE_OQ), _mm256_cmp_ps(v, v_max, _CMP_LE_OQ)), v_one);
+        const __m256 xc = _mm256_min_ps(_mm256_max_ps(v, v_min), v_clamp);
+        // Two-mult order ((xc-t_min)*inv_span)*scale_idx matches the scalar tail
+        // bitwise, so body and tail agree frame-for-frame (OMP bitwise safety).
+        const __m256 idx_f =
+            _mm256_mul_ps(_mm256_mul_ps(_mm256_sub_ps(xc, v_tmin), v_inv_span), v_scale_idx);
+        __m256i lo_i = _mm256_cvttps_epi32(idx_f);
+        lo_i = _mm256_max_epi32(lo_i, v_zero);
+        lo_i = _mm256_min_epi32(lo_i, v_top);
+        const __m256 frac = _mm256_sub_ps(idx_f, _mm256_cvtepi32_ps(lo_i));
+        const __m256 a = _mm256_i32gather_ps(trow, lo_i, 4);
+        const __m256 b = _mm256_i32gather_ps(trow, _mm256_add_epi32(lo_i, _mm256_set1_epi32(1)), 4);
+        const __m256 lerp = _mm256_add_ps(a, _mm256_mul_ps(frac, _mm256_sub_ps(b, a)));
+        const __m256 extrap = _mm256_mul_ps(v_bw, v);
+        const __m256 res = _mm256_add_ps(
+            _mm256_mul_ps(in_grid, lerp), _mm256_mul_ps(_mm256_sub_ps(v_one, in_grid), extrap));
+        _mm256_storeu_ps(row + f, res);
+      }
+      for (; f < num_frames; f++)
+      {
+        const float v = row[f];
+        const float in_grid = (v >= t_min && v <= t_max) ? 1.0f : 0.0f;
+        const float xc = std::min(std::max(v, t_min), t_clamp);
+        const float idx_f = (xc - t_min) * inv_span * scale_idx;
+        int lo = (int)idx_f;
+        if (lo < 0)
+          lo = 0;
+        else if (lo > kTableSize - 1)
+          lo = kTableSize - 1;
+        const float frac = idx_f - (float)lo;
+        float ab[2];
+        std::memcpy(ab, trow + lo, sizeof(ab));
+        const float lerp = ab[0] + frac * (ab[1] - ab[0]);
+        const float extrap = bw * v;
+        row[f] = in_grid * lerp + (1.0f - in_grid) * extrap;
+      }
+    }
+    else
+#endif
+    {
+      for (int f = 0; f < num_frames; f++)
+      {
+        const float v = row[f];
+        const float in_grid = (v >= t_min && v <= t_max) ? 1.0f : 0.0f;
+        const float xc = std::min(std::max(v, t_min), t_clamp);
+        const float idx_f = (xc - t_min) * inv_span * scale_idx;
+        int lo = (int)idx_f;
+        if (lo < 0)
+          lo = 0;
+        else if (lo > kTableSize - 1)
+          lo = kTableSize - 1;
+        const float frac = idx_f - (float)lo;
+        float ab[2];
+        std::memcpy(ab, trow + lo, sizeof(ab));
+        const float lerp = ab[0] + frac * (ab[1] - ab[0]);
+        const float extrap = bw * v;
+        row[f] = in_grid * lerp + (1.0f - in_grid) * extrap;
+      }
     }
   }
 }

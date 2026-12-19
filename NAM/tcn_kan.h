@@ -107,6 +107,14 @@ private:
   Eigen::MatrixXf mSplineTable;     ///< (channels x kTableSize)
   Eigen::VectorXf mBaseWeight;      ///< (channels,)
   Eigen::MatrixXf mSplineWeight;    ///< (channels x n_basis)
+
+  /// \brief Contiguous per-channel copy of mSplineTable for fast gathers.
+  ///
+  /// Layout: mTableFlat[c * kTableSize + lo] = mSplineTable(c, lo). Each
+  /// channel's table row is contiguous, so the per-value table lookup in
+  /// apply() reads sequentially within a channel row instead of striding by
+  /// the channel count. Filled by build_table().
+  std::vector<float> mTableFlat;
 };
 
 /// \brief One residual TCN block

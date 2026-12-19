@@ -150,36 +150,56 @@ void nam::tcnkan::KANSpline::build_table()
   const Eigen::Map<Eigen::VectorXf> x_table_map(mXTable.data(), kTableSize);
   mSplineTable.noalias() = mBaseWeight * x_table_map.transpose();
   mSplineTable.noalias() += mSplineWeight * mBasisMatrix.transpose();
+
+  // Mirror into the contiguous per-channel layout used by apply().
+  mTableFlat.resize((size_t)mChannels * kTableSize);
+  for (int c = 0; c < mChannels; c++)
+  {
+    float* row = mTableFlat.data() + (size_t)c * kTableSize;
+    for (int lo = 0; lo < kTableSize; lo++)
+      row[lo] = mSplineTable(c, lo);
+  }
 }
 
 void nam::tcnkan::KANSpline::apply(Eigen::MatrixXf& x, const int num_frames) const
 {
   const float t_min = mParams.t_min;
   const float t_max = mParams.t_max;
+  const float t_clamp = t_max - kEpsClamp;
   const float inv_span = 1.0f / (t_max - t_min);
   const float scale_idx = (float)(kTableSize - 1);
+  const float* NAM_RESTRICT table = mTableFlat.data();
+  const float* NAM_RESTRICT base = mBaseWeight.data();
 
-  for (int c = 0; c < mChannels; c++)
+  // Frame-outer / channel-inner: x(c, f) for a fixed f is contiguous across
+  // channels (column-major storage), so this ordering keeps the stream access
+  // cache-friendly. The table row per channel is contiguous (mTableFlat), so
+  // the gather reads sequentially within a row.
+  //
+  // Branchless: the in-grid lerp and the out-of-grid extrapolation are both
+  // computed and selected arithmetically, removing the data-dependent branch
+  // (and its mispredicts). Out-of-grid gathers stay in bounds because the
+  // clamped index maps into [t_min, t_max - eps] -> lo in [0, kTableSize-1].
+  for (int f = 0; f < num_frames; f++)
   {
-    const float base = mBaseWeight(c);
-    for (int f = 0; f < num_frames; f++)
+    float* NAM_RESTRICT frame = x.data() + (size_t)f * mChannels;
+    for (int c = 0; c < mChannels; c++)
     {
-      const float v = x(c, f);
-      if (v >= t_min && v <= t_max)
-      {
-        // Inside grid: clamp, map to table index, linear interpolate.
-        const float xc = std::min(std::max(v, t_min), t_max - kEpsClamp);
-        const float idx_f = (xc - t_min) * inv_span * scale_idx;
-        const int lo = (int)std::floor(idx_f);
-        const int hi = std::min(lo + 1, kTableSize - 1);
-        const float frac = idx_f - (float)lo;
-        x(c, f) = (1.0f - frac) * mSplineTable(c, lo) + frac * mSplineTable(c, hi);
-      }
-      else
-      {
-        // Outside grid: linear extrapolation (spline term is zero).
-        x(c, f) = base * v;
-      }
+      const float v = frame[c];
+      const float in_grid = (v >= t_min && v <= t_max) ? 1.0f : 0.0f;
+      const float xc = std::min(std::max(v, t_min), t_clamp);
+      const float idx_f = (xc - t_min) * inv_span * scale_idx;
+      int lo = (int)idx_f;
+      if (lo < 0)
+        lo = 0;
+      else if (lo > kTableSize - 1)
+        lo = kTableSize - 1;
+      const int hi = (lo < kTableSize - 1) ? lo + 1 : kTableSize - 1;
+      const float frac = idx_f - (float)lo;
+      const float* NAM_RESTRICT row = table + (size_t)c * kTableSize;
+      const float lerp = (1.0f - frac) * row[lo] + frac * row[hi];
+      const float extrap = base[c] * v;
+      frame[c] = in_grid * lerp + (1.0f - in_grid) * extrap;
     }
   }
 }

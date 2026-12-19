@@ -21,7 +21,12 @@ namespace
 constexpr int kTCNKANMinChunk = 256;
 
 /// \brief Minimum total frames before OpenMP frame parallelism kicks in.
-constexpr int kTCNKANMinFrames = 512;
+///
+/// Below ~1024 frames the fork/join overhead exceeds the parallel benefit
+/// (measured: buffer 512 -> OMP ~93% of sequential, i.e. slower; the gain only
+/// appears at large buffers, e.g. 4096 -> ~127%). Typical DAW buffers (64-512)
+/// therefore run the sequential path, which is faster at those sizes.
+constexpr int kTCNKANMinFrames = 1024;
 
 int TCNKANEnvInt(const char* name, const int defaultValue)
 {

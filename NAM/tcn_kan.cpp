@@ -260,44 +260,308 @@ void nam::tcnkan::KANSpline::applyRange(Eigen::MatrixXf& x, const int begin, con
   }
 }
 
+void nam::tcnkan::KANSpline::applyPlanar(float* x, const int stride, const int begin, const int num_frames) const
+{
+  const float t_min = mParams.t_min;
+  const float t_max = mParams.t_max;
+  const float t_clamp = t_max - kEpsClamp;
+  const float inv_span = 1.0f / (t_max - t_min);
+  const float scale_idx = (float)(kTableSize - 1);
+  const float* NAM_RESTRICT table = mTableFlat.data();
+  const float* NAM_RESTRICT base = mBaseWeight.data();
+
+  // Channel-outer / frame-inner: x is planar, so each channel's frames are
+  // contiguous. Same per-value math as applyRange (branchless select), giving
+  // bitwise-identical results; the contiguous layout keeps the row access
+  // cache-friendly and the inner loop auto-vectorizable where possible.
+  for (int c = 0; c < mChannels; c++)
+  {
+    float* NAM_RESTRICT row = x + (size_t)c * stride + begin;
+    const float* NAM_RESTRICT trow = table + (size_t)c * kTableSize;
+    const float bw = base[c];
+    for (int f = 0; f < num_frames; f++)
+    {
+      const float v = row[f];
+      const float in_grid = (v >= t_min && v <= t_max) ? 1.0f : 0.0f;
+      const float xc = std::min(std::max(v, t_min), t_clamp);
+      const float idx_f = (xc - t_min) * inv_span * scale_idx;
+      int lo = (int)idx_f;
+      if (lo < 0)
+        lo = 0;
+      else if (lo > kTableSize - 1)
+        lo = kTableSize - 1;
+      const int hi = (lo < kTableSize - 1) ? lo + 1 : kTableSize - 1;
+      const float frac = idx_f - (float)lo;
+      const float lerp = (1.0f - frac) * trow[lo] + frac * trow[hi];
+      const float extrap = bw * v;
+      row[f] = in_grid * lerp + (1.0f - in_grid) * extrap;
+    }
+  }
+}
+
+// PlanarPointwise =============================================================
+
+nam::tcnkan::PlanarPointwise::PlanarPointwise(const int in_channels, const int out_channels, const bool do_bias)
+: mInChannels(in_channels)
+, mOutChannels(out_channels)
+, mDoBias(do_bias)
+, mWeight((size_t)in_channels * out_channels, 0.0f)
+, mBias(do_bias ? (size_t)out_channels : 0, 0.0f)
+{
+}
+
+void nam::tcnkan::PlanarPointwise::set_weights(std::vector<float>::iterator& weights)
+{
+  // Conv1x1 order: out-major, in-inner (w[o*in_ch + i]), then bias.
+  for (int o = 0; o < mOutChannels; o++)
+    for (int i = 0; i < mInChannels; i++)
+      mWeight[(size_t)o * mInChannels + i] = *(weights++);
+  if (mDoBias)
+    for (int o = 0; o < mOutChannels; o++)
+      mBias[o] = *(weights++);
+}
+
+void nam::tcnkan::PlanarPointwise::SetMaxBufferSize(const int maxBufferSize)
+{
+  mMaxBufferSize = maxBufferSize;
+  mOutput.assign((size_t)mOutChannels * maxBufferSize, 0.0f);
+}
+
+void nam::tcnkan::PlanarPointwise::Process(const float* input, const int in_stride, const int begin,
+                                           const int num_frames)
+{
+  // Mirror Conv1x1::process_impl: out[o, f] = ((w0*in0 + w1*in1) + ...) + bias,
+  // accumulated left-associatively over i (first term assigns), bias last.
+  const float* NAM_RESTRICT weight = mWeight.data();
+  float* NAM_RESTRICT output = mOutput.data();
+  for (int o = 0; o < mOutChannels; o++)
+  {
+    float* NAM_RESTRICT out_row = output + (size_t)o * mMaxBufferSize + begin;
+    const float* NAM_RESTRICT wrow = weight + (size_t)o * mInChannels;
+    // First input channel assigns (no leading +0), matching the specialized
+    // Conv1x1 paths; remaining channels accumulate.
+    const float* NAM_RESTRICT in_row0 = input + begin;
+    for (int f = 0; f < num_frames; f++)
+      out_row[f] = wrow[0] * in_row0[f];
+    for (int i = 1; i < mInChannels; i++)
+    {
+      const float w = wrow[i];
+      const float* NAM_RESTRICT in_row = input + (size_t)i * in_stride + begin;
+      for (int f = 0; f < num_frames; f++)
+        out_row[f] += w * in_row[f];
+    }
+    if (mDoBias)
+    {
+      const float b = mBias[o];
+      for (int f = 0; f < num_frames; f++)
+        out_row[f] += b;
+    }
+  }
+}
+
+// PlanarRingConv ===============================================================
+
+void nam::tcnkan::PlanarRingConv::set_size(const int in_channels, const int out_channels, const int kernel_size,
+                                           const int dilation, const bool do_bias)
+{
+  mInChannels = in_channels;
+  mOutChannels = out_channels;
+  mKernelSize = kernel_size;
+  mBaseDilation = dilation;
+  mDilation = dilation;
+  mDilationScale = 1;
+  mDoBias = do_bias;
+  mWeight.assign((size_t)kernel_size * out_channels * in_channels, 0.0f);
+  mBias.assign(do_bias ? (size_t)out_channels : 0, 0.0f);
+}
+
+void nam::tcnkan::PlanarRingConv::set_weights(std::vector<float>::iterator& weights)
+{
+  // Conv1D order: out-major, in-middle, kernel-inner. Consume in that order and
+  // remap into [k][o][i] so Compute can read a contiguous per-tap [o][i] block.
+  for (int o = 0; o < mOutChannels; o++)
+    for (int i = 0; i < mInChannels; i++)
+      for (int k = 0; k < mKernelSize; k++)
+        mWeight[((size_t)k * mOutChannels + o) * mInChannels + i] = *(weights++);
+  if (mDoBias)
+    for (int o = 0; o < mOutChannels; o++)
+      mBias[o] = *(weights++);
+}
+
+void nam::tcnkan::PlanarRingConv::SetMaxBufferSize(const int maxBufferSize)
+{
+  mMaxBufferSize = maxBufferSize;
+  mMaxLookback = mKernelSize > 0 ? (long)(mKernelSize - 1) * (long)mDilation : 0;
+  mStorageCols = 2 * mMaxLookback + (long)maxBufferSize;
+  mStorage.assign((size_t)mInChannels * (size_t)mStorageCols, 0.0f);
+  mWritePos = mMaxLookback;
+}
+
+void nam::tcnkan::PlanarRingConv::SetDilationScale(const int scale)
+{
+  const int dilation_scale = std::max(1, scale);
+  if (mDilationScale == dilation_scale)
+    return;
+  mDilationScale = dilation_scale;
+  mDilation = mBaseDilation * mDilationScale;
+  if (mMaxBufferSize > 0)
+    SetMaxBufferSize(mMaxBufferSize);
+}
+
+void nam::tcnkan::PlanarRingConv::RewindIfNeeded(const int num_frames)
+{
+  if (mWritePos + (long)num_frames <= mStorageCols)
+    return;
+  if (mMaxLookback == 0)
+  {
+    mWritePos = 0;
+    return;
+  }
+  // Copy the max_lookback history just written back to the start (no aliasing:
+  // copy_start = write_pos - max_lookback >= max_lookback).
+  const long copy_start = mWritePos - mMaxLookback;
+  for (int c = 0; c < mInChannels; c++)
+  {
+    float* NAM_RESTRICT row = mStorage.data() + (size_t)c * mStorageCols;
+    for (long j = 0; j < mMaxLookback; j++)
+      row[j] = row[copy_start + j];
+  }
+  mWritePos = mMaxLookback;
+}
+
+void nam::tcnkan::PlanarRingConv::WriteInput(const float* input, const int in_stride, const int num_frames)
+{
+  RewindIfNeeded(num_frames);
+  // Write input[c, f] into storage[c, write_pos + f] (contiguous per channel).
+  float* NAM_RESTRICT storage = mStorage.data();
+  for (int c = 0; c < mInChannels; c++)
+  {
+    const float* NAM_RESTRICT in_row = input + (size_t)c * in_stride;
+    float* NAM_RESTRICT dst = storage + (size_t)c * mStorageCols + mWritePos;
+    for (int f = 0; f < num_frames; f++)
+      dst[f] = in_row[f];
+  }
+}
+
+void nam::tcnkan::PlanarRingConv::ProcessRange(float* output, const int out_stride, const int begin,
+                                               const int num_frames)
+{
+  // Mirror Conv1D::ProcessRange's general accumulation: zero the output, then
+  // for each tap k add sum_i w[k,o,i] * in[i, f - lookback_k]; bias added last.
+  // The ring is read-only here (WriteInput ran for all frames), so disjoint
+  // [begin, begin + num_frames) output ranges are race-free.
+  const int C_out = mOutChannels;
+  const int C_in = mInChannels;
+  const int K = mKernelSize;
+  const long dil = mDilation;
+  const float* NAM_RESTRICT storage = mStorage.data();
+  const float* NAM_RESTRICT weight = mWeight.data();
+
+  for (int o = 0; o < C_out; o++)
+  {
+    float* NAM_RESTRICT out_row = output + (size_t)o * out_stride + begin;
+    for (int f = 0; f < num_frames; f++)
+      out_row[f] = 0.0f;
+  }
+
+  for (int k = 0; k < K; k++)
+  {
+    const long lookback = dil * (long)(K - 1 - k);
+    // Column of the ring holding frame `begin` for tap k.
+    const float* NAM_RESTRICT tap_base = storage + mWritePos + (long)begin - lookback;
+    for (int o = 0; o < C_out; o++)
+    {
+      float* NAM_RESTRICT out_row = output + (size_t)o * out_stride + begin;
+      const float* NAM_RESTRICT wrow = weight + ((size_t)k * C_out + o) * C_in;
+      for (int i = 0; i < C_in; i++)
+      {
+        const float w = wrow[i];
+        const float* NAM_RESTRICT in_row = tap_base + (size_t)i * mStorageCols;
+        for (int f = 0; f < num_frames; f++)
+          out_row[f] += w * in_row[f];
+      }
+    }
+  }
+
+  if (mDoBias)
+    for (int o = 0; o < C_out; o++)
+    {
+      float* NAM_RESTRICT out_row = output + (size_t)o * out_stride + begin;
+      const float b = mBias[o];
+      for (int f = 0; f < num_frames; f++)
+        out_row[f] += b;
+    }
+}
+
+void nam::tcnkan::PlanarRingConv::AdvanceHistory(const int num_frames)
+{
+  mWritePos += (long)num_frames;
+}
+
+void nam::tcnkan::PlanarRingConv::Process(const float* input, const int in_stride, float* output,
+                                          const int out_stride, const int num_frames)
+{
+  WriteInput(input, in_stride, num_frames);
+  ProcessRange(output, out_stride, 0, num_frames);
+  AdvanceHistory(num_frames);
+}
+
+void nam::tcnkan::PlanarRingConv::FillHistory(const float* sample, const int sample_stride)
+{
+  // Fill every ring column with the steady-state sample (mirrors RingBuffer::
+  // FillWithSample) and reset the write pointer to max_lookback.
+  float* NAM_RESTRICT storage = mStorage.data();
+  for (int c = 0; c < mInChannels; c++)
+  {
+    const float v = sample[(size_t)c * sample_stride];
+    float* NAM_RESTRICT row = storage + (size_t)c * mStorageCols;
+    for (long j = 0; j < mStorageCols; j++)
+      row[j] = v;
+  }
+  mWritePos = mMaxLookback;
+}
+
 // TCNKANBlock =================================================================
 
 void nam::tcnkan::TCNKANBlock::set_weights(const int channels, const int kernel_size, const int dilation,
                                            const bool use_norm, const bool use_input_mixer, const int cond_channels,
                                            const SplineParams& spline_params, std::vector<float>::iterator& weights)
 {
+  mChannels = channels;
+
   // Causal dilated conv (weight + bias)
-  conv.set_size_and_weights_(channels, channels, kernel_size, dilation, true, 1, weights);
+  conv.set_size(channels, channels, kernel_size, dilation, true);
+  conv.set_weights(weights);
 
   // Optional input mixer (weight only; bias=False)
   if (use_input_mixer)
   {
     input_mixer.emplace(cond_channels, channels, false);
-    input_mixer->set_weights_(weights);
+    input_mixer->set_weights(weights);
   }
 
   // BatchNorm (weight, bias, running_mean, running_var) — eps is fixed.
   mUseNorm = use_norm;
   if (use_norm)
   {
-    Eigen::VectorXf bn_weight(Eigen::VectorXf::Zero(channels));
-    Eigen::VectorXf bn_bias(Eigen::VectorXf::Zero(channels));
-    Eigen::VectorXf running_mean(Eigen::VectorXf::Zero(channels));
-    Eigen::VectorXf running_var(Eigen::VectorXf::Zero(channels));
+    std::vector<float> bn_weight(channels, 0.0f);
+    std::vector<float> bn_bias(channels, 0.0f);
+    std::vector<float> running_mean(channels, 0.0f);
+    std::vector<float> running_var(channels, 0.0f);
     for (int c = 0; c < channels; c++)
-      bn_weight(c) = *(weights++);
+      bn_weight[c] = *(weights++);
     for (int c = 0; c < channels; c++)
-      bn_bias(c) = *(weights++);
+      bn_bias[c] = *(weights++);
     for (int c = 0; c < channels; c++)
-      running_mean(c) = *(weights++);
+      running_mean[c] = *(weights++);
     for (int c = 0; c < channels; c++)
-      running_var(c) = *(weights++);
-    mBnScale.resize(channels);
-    mBnLoc.resize(channels);
+      running_var[c] = *(weights++);
+    mBnScale.assign(channels, 0.0f);
+    mBnLoc.assign(channels, 0.0f);
     for (int c = 0; c < channels; c++)
     {
-      mBnScale(c) = bn_weight(c) / std::sqrt(kBnEps + running_var(c));
-      mBnLoc(c) = bn_bias(c) - mBnScale(c) * running_mean(c);
+      mBnScale[c] = bn_weight[c] / std::sqrt(kBnEps + running_var[c]);
+      mBnLoc[c] = bn_bias[c] - mBnScale[c] * running_mean[c];
     }
   }
 
@@ -308,7 +572,7 @@ void nam::tcnkan::TCNKANBlock::set_weights(const int channels, const int kernel_
 
   // 1x1 proj (weight + bias)
   proj.emplace(channels, channels, true);
-  proj->set_weights_(weights);
+  proj->set_weights(weights);
 }
 
 void nam::tcnkan::TCNKANBlock::SetMaxBufferSize(const int maxBufferSize)
@@ -318,7 +582,8 @@ void nam::tcnkan::TCNKANBlock::SetMaxBufferSize(const int maxBufferSize)
     proj->SetMaxBufferSize(maxBufferSize);
   if (input_mixer.has_value())
     input_mixer->SetMaxBufferSize(maxBufferSize);
-  mScratch.resize(channels_out(), maxBufferSize);
+  mScratchStride = maxBufferSize;
+  mScratch.assign((size_t)mChannels * (size_t)maxBufferSize, 0.0f);
 }
 
 void nam::tcnkan::TCNKANBlock::SetTimeScale(const int scale)
@@ -336,91 +601,152 @@ int nam::tcnkan::TCNKANBlock::channels_out() const
   return (int)conv.get_out_channels();
 }
 
-void nam::tcnkan::TCNKANBlock::Process(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond, const int num_frames,
-                                       Eigen::MatrixXf* post_acc)
+void nam::tcnkan::TCNKANBlock::Process(float* stream, const int stream_stride, const float* cond,
+                                       const int cond_stride, const int num_frames, float* post_acc,
+                                       const int post_stride)
 {
-  // Dilated causal conv into scratch.
-  conv.Process(stream, num_frames);
-  mScratch.leftCols(num_frames) = conv.GetOutput().leftCols(num_frames);
+  // Dilated causal conv: stream -> scratch (planar; write + compute + advance).
+  conv.Process(stream, stream_stride, mScratch.data(), mScratchStride, num_frames);
 
   // Optional right-aligned 1x1 mix of the conditioning signal.
   if (input_mixer.has_value())
   {
-    input_mixer->process_(cond, num_frames);
-    mScratch.leftCols(num_frames) += input_mixer->GetOutput().leftCols(num_frames);
+    input_mixer->Process(cond, cond_stride, 0, num_frames);
+    const float* NAM_RESTRICT mout = input_mixer->GetOutput();
+    const int mos = input_mixer->GetOutputStride();
+    float* NAM_RESTRICT scr = mScratch.data();
+    for (int c = 0; c < mChannels; c++)
+    {
+      float* NAM_RESTRICT srow = scr + (size_t)c * mScratchStride;
+      const float* NAM_RESTRICT mrow = mout + (size_t)c * mos;
+      for (int f = 0; f < num_frames; f++)
+        srow[f] += mrow[f];
+    }
   }
 
   // BatchNorm (frozen running stats: affine transform).
   if (mUseNorm)
   {
-    for (int f = 0; f < num_frames; f++)
-      mScratch.col(f) = mScratch.col(f).cwiseProduct(mBnScale) + mBnLoc;
+    float* NAM_RESTRICT scr = mScratch.data();
+    for (int c = 0; c < mChannels; c++)
+    {
+      const float s = mBnScale[c];
+      const float l = mBnLoc[c];
+      float* NAM_RESTRICT row = scr + (size_t)c * mScratchStride;
+      for (int f = 0; f < num_frames; f++)
+        row[f] = row[f] * s + l;
+    }
   }
 
   // Spline activation.
-  spline.apply(mScratch, num_frames);
+  spline.applyPlanar(mScratch.data(), mScratchStride, 0, num_frames);
 
   // Head accumulation: post-activation output feeds the accumulate head.
   if (post_acc != nullptr)
-    post_acc->leftCols(num_frames).noalias() += mScratch.leftCols(num_frames);
+  {
+    float* NAM_RESTRICT scr = mScratch.data();
+    for (int c = 0; c < mChannels; c++)
+    {
+      float* NAM_RESTRICT arow = post_acc + (size_t)c * post_stride;
+      const float* NAM_RESTRICT srow = scr + (size_t)c * mScratchStride;
+      for (int f = 0; f < num_frames; f++)
+        arow[f] += srow[f];
+    }
+  }
 
   // 1x1 projection, then right-aligned residual add (same frame alignment).
-  proj->process_(mScratch.leftCols(num_frames), num_frames);
-  stream.leftCols(num_frames).noalias() += proj->GetOutput().leftCols(num_frames);
+  proj->Process(mScratch.data(), mScratchStride, 0, num_frames);
+  const float* NAM_RESTRICT pout = proj->GetOutput();
+  const int pos = proj->GetOutputStride();
+  for (int c = 0; c < mChannels; c++)
+  {
+    float* NAM_RESTRICT srow = stream + (size_t)c * stream_stride;
+    const float* NAM_RESTRICT prow = pout + (size_t)c * pos;
+    for (int f = 0; f < num_frames; f++)
+      srow[f] += prow[f];
+  }
 }
 
-void nam::tcnkan::TCNKANBlock::WriteHistory(Eigen::MatrixXf& stream, const int num_frames)
+void nam::tcnkan::TCNKANBlock::WriteHistory(float* stream, const int stream_stride, const int num_frames)
 {
-  conv.WriteInput(stream, num_frames);
+  conv.WriteInput(stream, stream_stride, num_frames);
 }
 
 void nam::tcnkan::TCNKANBlock::AdvanceHistory(const int num_frames)
 {
-  conv.AdvanceInput(num_frames);
+  conv.AdvanceHistory(num_frames);
 }
 
-void nam::tcnkan::TCNKANBlock::ProcessChunk(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond, const int begin,
-                                            const int num_frames, Eigen::MatrixXf* post_acc)
+void nam::tcnkan::TCNKANBlock::ProcessChunk(float* stream, const int stream_stride, const float* cond,
+                                            const int cond_stride, const int begin, const int num_frames,
+                                            float* post_acc, const int post_stride)
 {
   // Same math as Process, restricted to columns [begin, begin + num_frames).
   // Contract: WriteHistory must have written all frames first, so the conv
   // ring is read-only here; every write below targets disjoint columns, which
   // makes concurrent calls over disjoint ranges race-free.
-  conv.ProcessRange(begin, num_frames);
-  mScratch.middleCols(begin, num_frames) = conv.GetOutput().middleCols(begin, num_frames);
+  conv.ProcessRange(mScratch.data(), mScratchStride, begin, num_frames);
 
-  // Optional right-aligned 1x1 mix of the conditioning signal.
   if (input_mixer.has_value())
   {
-    input_mixer->process_(cond.middleCols(begin, num_frames), begin, num_frames);
-    mScratch.middleCols(begin, num_frames) += input_mixer->GetOutput().middleCols(begin, num_frames);
+    input_mixer->Process(cond, cond_stride, begin, num_frames);
+    const float* NAM_RESTRICT mout = input_mixer->GetOutput();
+    const int mos = input_mixer->GetOutputStride();
+    float* NAM_RESTRICT scr = mScratch.data();
+    for (int c = 0; c < mChannels; c++)
+    {
+      float* NAM_RESTRICT srow = scr + (size_t)c * mScratchStride + begin;
+      const float* NAM_RESTRICT mrow = mout + (size_t)c * mos + begin;
+      for (int f = 0; f < num_frames; f++)
+        srow[f] += mrow[f];
+    }
   }
 
-  // BatchNorm (frozen running stats: affine transform).
   if (mUseNorm)
   {
-    for (int f = begin; f < begin + num_frames; f++)
-      mScratch.col(f) = mScratch.col(f).cwiseProduct(mBnScale) + mBnLoc;
+    float* NAM_RESTRICT scr = mScratch.data();
+    for (int c = 0; c < mChannels; c++)
+    {
+      const float s = mBnScale[c];
+      const float l = mBnLoc[c];
+      float* NAM_RESTRICT row = scr + (size_t)c * mScratchStride + begin;
+      for (int f = 0; f < num_frames; f++)
+        row[f] = row[f] * s + l;
+    }
   }
 
-  // Spline activation.
-  spline.applyRange(mScratch, begin, num_frames);
+  spline.applyPlanar(mScratch.data(), mScratchStride, begin, num_frames);
 
-  // Head accumulation: post-activation output feeds the accumulate head.
   if (post_acc != nullptr)
-    post_acc->middleCols(begin, num_frames).noalias() += mScratch.middleCols(begin, num_frames);
+  {
+    float* NAM_RESTRICT scr = mScratch.data();
+    for (int c = 0; c < mChannels; c++)
+    {
+      float* NAM_RESTRICT arow = post_acc + (size_t)c * post_stride + begin;
+      const float* NAM_RESTRICT srow = scr + (size_t)c * mScratchStride + begin;
+      for (int f = 0; f < num_frames; f++)
+        arow[f] += srow[f];
+    }
+  }
 
-  // 1x1 projection, then right-aligned residual add (same frame alignment).
-  proj->process_(mScratch.middleCols(begin, num_frames), begin, num_frames);
-  stream.middleCols(begin, num_frames).noalias() += proj->GetOutput().middleCols(begin, num_frames);
+  proj->Process(mScratch.data(), mScratchStride, begin, num_frames);
+  const float* NAM_RESTRICT pout = proj->GetOutput();
+  const int pos = proj->GetOutputStride();
+  for (int c = 0; c < mChannels; c++)
+  {
+    float* NAM_RESTRICT srow = stream + (size_t)c * stream_stride + begin;
+    const float* NAM_RESTRICT prow = pout + (size_t)c * pos + begin;
+    for (int f = 0; f < num_frames; f++)
+      srow[f] += prow[f];
+  }
 }
 
-void nam::tcnkan::TCNKANBlock::PrewarmStep(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond,
-                                           Eigen::MatrixXf* post_acc)
+void nam::tcnkan::TCNKANBlock::PrewarmStep(float* stream, const int stream_stride, const float* cond,
+                                           const int cond_stride, float* post_acc, const int post_stride)
 {
   // Fill the conv history with the current (steady-state) stream column.
-  conv.FillHistory(stream.col(0));
-  Process(stream, cond, 1, post_acc);
+  conv.FillHistory(stream, stream_stride);
+  Process(stream, stream_stride, cond, cond_stride, 1, post_acc, post_stride);
 }
 
 // TCNKAN =====================================================================
@@ -430,11 +756,10 @@ nam::tcnkan::TCNKAN::TCNKAN(const int channels, const std::vector<int>& kernel_s
                             const bool use_norm, const bool input_mixer, const bool head_accumulate,
                             const bool input_conv_bias, std::vector<float>& weights, const double expected_sample_rate)
 : Buffer(1, 1, /*receptive_field=*/1 + (head_kernel_size - 1), expected_sample_rate)
-, mInputConv(1, channels, input_conv_bias)
-, mOutputConv()
 , mHeadScale(head_scale)
 , mHeadKernelSize(head_kernel_size)
 , mHeadAccumulate(head_accumulate)
+, mChannels(channels)
 {
   if (kernel_sizes.size() != dilations.size() || kernel_sizes.empty())
     throw std::runtime_error("TCNKAN: kernel_size/dilation count mismatch");
@@ -472,9 +797,10 @@ nam::tcnkan::TCNKAN::TCNKAN(const int channels, const std::vector<int>& kernel_s
     receptive_field += (kernel_sizes[i] - 1) * dilations[i];
   _set_receptive_field(receptive_field);
 
-  // Input conv (1 -> C, 1x1). The iterator advances as weights are consumed.
+  // Input conv (1 -> C, 1x1, planar). The iterator advances as weights are consumed.
   std::vector<float>::iterator it = weights.begin();
-  mInputConv.set_weights_(it);
+  mInputConv = PlanarPointwise(1, channels, input_conv_bias);
+  mInputConv.set_weights(it);
 
   // Residual blocks (single iterator advancing through the weight vector).
   mBlocks.resize(kernel_sizes.size());
@@ -482,8 +808,9 @@ nam::tcnkan::TCNKAN::TCNKAN(const int channels, const std::vector<int>& kernel_s
     mBlocks[i].set_weights(channels, kernel_sizes[i], dilations[i], use_norm, input_mixer, /*cond_channels=*/1,
                            spline_params, it);
 
-  // Output conv (C -> 1, head_kernel_size taps, dilation 1, bias).
-  mOutputConv.set_size_and_weights_(channels, 1, head_kernel_size, 1, true, 1, it);
+  // Output conv (C -> 1, head_kernel_size taps, dilation 1, bias, planar).
+  mOutputConv.set_size(channels, 1, head_kernel_size, 1, true);
+  mOutputConv.set_weights(it);
 
   if (it != weights.end())
     throw std::runtime_error("TCNKAN: trailing weights after output conv");
@@ -498,18 +825,39 @@ void nam::tcnkan::TCNKAN::SetMaxBufferSize(const int maxBufferSize)
   mOutputConv.SetMaxBufferSize(maxBufferSize);
   for (auto& block : mBlocks)
     block.SetMaxBufferSize(maxBufferSize);
-  mStream.resize(mBlocks.empty() ? 0 : (int)mBlocks[0].channels_out(), maxBufferSize);
-  mHeadAcc.resize(mStream.rows(), maxBufferSize);
+  mStride = maxBufferSize;
+  mStream.assign((size_t)mChannels * (size_t)maxBufferSize, 0.0f);
+  mHeadAcc.assign((size_t)mChannels * (size_t)maxBufferSize, 0.0f);
+  mHeadOut.assign((size_t)maxBufferSize, 0.0f);
 }
 
-void nam::tcnkan::TCNKAN::_run(const Eigen::MatrixXf& cond, const int num_frames, NAM_SAMPLE* output)
+void nam::tcnkan::TCNKAN::_run(const float* cond, const int cond_stride, const int num_frames, NAM_SAMPLE* output)
 {
-  // Input conv: 1 -> C (pointwise).
-  mInputConv.process_(cond, num_frames);
-  mStream.leftCols(num_frames) = mInputConv.GetOutput().leftCols(num_frames);
+  // Input conv: 1 -> C (pointwise, planar). cond -> mInputConv output; mStream = that.
+  mInputConv.Process(cond, cond_stride, 0, num_frames);
+  const float* NAM_RESTRICT in_out = mInputConv.GetOutput();
+  const int ios = mInputConv.GetOutputStride();
+  float* NAM_RESTRICT stream = mStream.data();
+  for (int c = 0; c < mChannels; c++)
+  {
+    float* NAM_RESTRICT srow = stream + (size_t)c * mStride;
+    const float* NAM_RESTRICT irow = in_out + (size_t)c * ios;
+    for (int f = 0; f < num_frames; f++)
+      srow[f] = irow[f];
+  }
 
+  float* post_acc = nullptr;
   if (mHeadAccumulate)
-    mHeadAcc.leftCols(num_frames).setZero();
+  {
+    float* NAM_RESTRICT acc = mHeadAcc.data();
+    for (int c = 0; c < mChannels; c++)
+    {
+      float* NAM_RESTRICT arow = acc + (size_t)c * mStride;
+      for (int f = 0; f < num_frames; f++)
+        arow[f] = 0.0f;
+    }
+    post_acc = mHeadAcc.data();
+  }
 
 #if defined(_OPENMP)
   // Frame-parallel path: the blocks are sequential (residual dependency), but
@@ -533,53 +881,52 @@ void nam::tcnkan::TCNKAN::_run(const Eigen::MatrixXf& cond, const int num_frames
       Eigen::setNbThreads(1);
 
       const int chunk_len = (num_frames + chunks - 1) / chunks;
-      Eigen::MatrixXf* post_acc = mHeadAccumulate ? &mHeadAcc : nullptr;
       for (auto& block : mBlocks)
       {
-        block.WriteHistory(mStream, num_frames);
+        block.WriteHistory(stream, mStride, num_frames);
         #pragma omp parallel for schedule(static)
         for (int c = 0; c < chunks; c++)
         {
           const int begin = c * chunk_len;
           const int len = std::min(chunk_len, num_frames - begin);
           if (len > 0)
-            block.ProcessChunk(mStream, cond, begin, len, post_acc);
+            block.ProcessChunk(stream, mStride, cond, cond_stride, begin, len, post_acc, mStride);
         }
         block.AdvanceHistory(num_frames);
       }
 
-      const Eigen::MatrixXf& head_input = mHeadAccumulate ? mHeadAcc : mStream;
-      mOutputConv.Process(head_input, num_frames);
+      const float* NAM_RESTRICT head_input = mHeadAccumulate ? mHeadAcc.data() : stream;
+      mOutputConv.Process(head_input, mStride, mHeadOut.data(), mStride, num_frames);
 
       const float head_scale = (float)mHeadScale;
       for (int s = 0; s < num_frames; s++)
-        output[s] = (NAM_SAMPLE)(head_scale * mOutputConv.GetOutput()(0, s));
+        output[s] = (NAM_SAMPLE)(head_scale * mHeadOut[s]);
       return;
     }
   }
 #endif
 
   for (auto& block : mBlocks)
-    block.Process(mStream, cond, num_frames, mHeadAccumulate ? &mHeadAcc : nullptr);
+    block.Process(stream, mStride, cond, cond_stride, num_frames, post_acc, mStride);
 
   // Head: accumulate variant sums post-activations; otherwise the final
   // residual stream feeds the output conv.
-  const Eigen::MatrixXf& head_input = mHeadAccumulate ? mHeadAcc : mStream;
-  mOutputConv.Process(head_input, num_frames);
+  const float* NAM_RESTRICT head_input = mHeadAccumulate ? mHeadAcc.data() : stream;
+  mOutputConv.Process(head_input, mStride, mHeadOut.data(), mStride, num_frames);
 
   const float head_scale = (float)mHeadScale;
   for (int s = 0; s < num_frames; s++)
-    output[s] = (NAM_SAMPLE)(head_scale * mOutputConv.GetOutput()(0, s));
+    output[s] = (NAM_SAMPLE)(head_scale * mHeadOut[s]);
 }
 
 void nam::tcnkan::TCNKAN::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames)
 {
   _update_buffers_(input, num_frames);
   const long i_start = _input_buffer_offset;
-  Eigen::MatrixXf cond(1, num_frames);
+  std::vector<float> cond((size_t)num_frames);
   for (int i = 0; i < num_frames; i++)
-    cond(0, i) = _input_buffers[0][i_start + i];
-  _run(cond, num_frames, output[0]);
+    cond[i] = _input_buffers[0][i_start + i];
+  _run(cond.data(), num_frames, num_frames, output[0]);
   nam::Buffer::_advance_input_buffer_(num_frames);
 }
 
@@ -603,10 +950,10 @@ void nam::tcnkan::TCNKAN::process_strided(const NAM_SAMPLE* input, int inputStri
   for (long i = _input_buffer_offset, j = 0; j < num_frames; i++, j++)
     _input_buffers[0][i] = (float)input[(size_t)j * (size_t)inputStride];
 
-  Eigen::MatrixXf cond(1, num_frames);
+  std::vector<float> cond((size_t)num_frames);
   for (int i = 0; i < num_frames; i++)
-    cond(0, i) = _input_buffers[0][_input_buffer_offset + i];
-  _run(cond, num_frames, output);
+    cond[i] = _input_buffers[0][_input_buffer_offset + i];
+  _run(cond.data(), num_frames, num_frames, output);
 
   nam::Buffer::_advance_input_buffer_(num_frames);
 }
@@ -618,26 +965,36 @@ void nam::tcnkan::TCNKAN::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* c
 
   // Steady-state prewarm: fill each conv's history with the current stream
   // column and advance one frame per block (mirrors ConvNet::prewarm).
-  Eigen::MatrixXf cond(1, 1);
-  cond(0, 0) = constantInput == nullptr ? 0.0f : (float)constantInput[0];
+  float cond[1];
+  cond[0] = constantInput == nullptr ? 0.0f : (float)constantInput[0];
 
-  mInputConv.process_(cond, 1);
-  mStream.leftCols(1) = mInputConv.GetOutput().leftCols(1);
+  // Input conv (planar): cond -> mInputConv output; mStream col 0 = that.
+  mInputConv.Process(cond, 1, 0, 1);
+  const float* NAM_RESTRICT in_out = mInputConv.GetOutput();
+  const int ios = mInputConv.GetOutputStride();
+  float* NAM_RESTRICT stream = mStream.data();
+  for (int c = 0; c < mChannels; c++)
+    stream[(size_t)c * mStride] = in_out[(size_t)c * ios];
 
+  float* post_acc = nullptr;
   if (mHeadAccumulate)
-    mHeadAcc.leftCols(1).setZero();
+  {
+    for (int c = 0; c < mChannels; c++)
+      mHeadAcc[(size_t)c * mStride] = 0.0f;
+    post_acc = mHeadAcc.data();
+  }
 
   for (auto& block : mBlocks)
-    block.PrewarmStep(mStream, cond, mHeadAccumulate ? &mHeadAcc : nullptr);
+    block.PrewarmStep(stream, mStride, cond, 1, post_acc, mStride);
 
   // Fill the output conv history with the head input's steady-state column
   // (the accumulator in head_accumulate mode, else the residual stream).
-  const Eigen::MatrixXf& head_input = mHeadAccumulate ? mHeadAcc : mStream;
-  mOutputConv.FillHistory(head_input.col(0));
-  mOutputConv.Process(head_input, 1);
+  const float* NAM_RESTRICT head_input = mHeadAccumulate ? mHeadAcc.data() : stream;
+  mOutputConv.FillHistory(head_input, mStride);
+  mOutputConv.Process(head_input, mStride, mHeadOut.data(), mStride, 1);
 
   if (constantOutput != nullptr)
-    constantOutput[0] = (NAM_SAMPLE)((float)mHeadScale * mOutputConv.GetOutput()(0, 0));
+    constantOutput[0] = (NAM_SAMPLE)((float)mHeadScale * mHeadOut[0]);
 }
 
 void nam::tcnkan::TCNKAN::SetTimeScale(const int scale)

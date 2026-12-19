@@ -95,6 +95,15 @@ public:
   /// \param num_frames Number of frames (columns) to process
   void applyRange(Eigen::MatrixXf& x, const int begin, const int num_frames) const;
 
+  /// \brief Planar variant of applyRange(): same per-value math, but x is laid
+  /// out planar (channel c's frames at x + c*stride, contiguous). Disjoint
+  /// [begin, begin + num_frames) ranges are race-free.
+  /// \param x Planar buffer (channels x >= stride); channel c at x + c*stride
+  /// \param stride Planar stride (frames per channel)
+  /// \param begin First frame to process
+  /// \param num_frames Number of frames to process
+  void applyPlanar(float* x, const int stride, const int begin, const int num_frames) const;
+
   int get_channels() const { return mChannels; }
   int get_n_basis() const { return mNBasis; }
 
@@ -123,6 +132,122 @@ private:
   /// apply() reads sequentially within a channel row instead of striding by
   /// the channel count. Filled by build_table().
   std::vector<float> mTableFlat;
+};
+
+/// \brief Planar 1x1 pointwise projection (Conv1x1 planar counterpart)
+///
+/// out[o, f] = sum_i weight[o*in_ch + i] * in[i, f] (+ bias[o]), accumulated
+/// left-associatively over i with bias added last — mirrors Conv1x1's
+/// process_impl ordering bitwise. Writes into an internal planar output buffer
+/// (out_ch x maxBufferSize), mirroring Conv1x1's internal _output.
+class PlanarPointwise
+{
+public:
+  PlanarPointwise() = default;
+  PlanarPointwise(const int in_channels, const int out_channels, const bool do_bias);
+
+  /// \brief Set weights (out-major, in-inner: w[o*in_ch + i]; then bias if present)
+  /// \param weights Iterator into the weights vector; advanced as consumed
+  void set_weights(std::vector<float>::iterator& weights);
+
+  /// \brief Size the internal output buffer
+  void SetMaxBufferSize(const int maxBufferSize);
+
+  int get_in_channels() const { return mInChannels; }
+  int get_out_channels() const { return mOutChannels; }
+  const float* GetOutput() const { return mOutput.data(); }
+  int GetOutputStride() const { return mMaxBufferSize; }
+
+  /// \brief Process input columns [begin, begin + num_frames) into the internal
+  /// output buffer (fresh assign, mirroring Conv1x1::process_).
+  /// \param input Planar input; channel i at input + i*in_stride
+  /// \param in_stride Planar stride of input (frames per channel)
+  /// \param begin First column to process
+  /// \param num_frames Number of frames to process
+  void Process(const float* input, const int in_stride, const int begin, const int num_frames);
+
+private:
+  int mInChannels = 0;
+  int mOutChannels = 0;
+  bool mDoBias = false;
+  std::vector<float> mWeight; ///< [o * in_ch + i]
+  std::vector<float> mBias;   ///< (out_ch) if do_bias
+  std::vector<float> mOutput; ///< Planar output (out_ch x maxBufferSize)
+  int mMaxBufferSize = 0;
+};
+
+/// \brief Planar causal dilated convolution (Conv1D planar counterpart)
+///
+/// Planar ring buffer: per-channel contiguous storage (stride mStorageCols),
+/// write_pos = max_lookback, storage = 2*max_lookback + max_buffer_size —
+/// mirrors RingBuffer's layout. Compute reads contiguous per-channel rows and
+/// accumulates out[o, f] += w * in[i, f] over taps (auto-vectorizable), bias
+/// added last. Weights are consumed in Conv1D order (out-major, in-middle,
+/// kernel-inner) and remapped to [k][o][i] for tap-major access.
+class PlanarRingConv
+{
+public:
+  PlanarRingConv() = default;
+
+  /// \brief Configure sizes (no weights yet)
+  void set_size(const int in_channels, const int out_channels, const int kernel_size, const int dilation,
+                const bool do_bias);
+
+  /// \brief Set weights (Conv1D order: for o { for i { for k } }, then bias)
+  /// \param weights Iterator into the weights vector; advanced as consumed
+  void set_weights(std::vector<float>::iterator& weights);
+
+  /// \brief Size the ring buffer (+ output is supplied by the caller)
+  void SetMaxBufferSize(const int maxBufferSize);
+
+  /// \brief Scale the dilation (plugin oversampling via SetTimeScale)
+  void SetDilationScale(const int scale);
+
+  int get_in_channels() const { return mInChannels; }
+  int get_out_channels() const { return mOutChannels; }
+  int get_kernel_size() const { return mKernelSize; }
+  int get_dilation() const { return mDilation; }
+  int get_receptive_field() const { return (mKernelSize - 1) * mDilation; }
+
+  /// \brief Full path: write input into the ring, compute into output, advance.
+  /// \param input Planar input (in_ch x num_frames); channel i at input + i*in_stride
+  /// \param output Planar output (out_ch x num_frames); channel o at output + o*out_stride
+  void Process(const float* input, const int in_stride, float* output, const int out_stride, const int num_frames);
+
+  /// \brief Chunked phase 1: write input into the ring (no compute/advance).
+  void WriteInput(const float* input, const int in_stride, const int num_frames);
+
+  /// \brief Chunked phase 2: compute output columns [begin, begin + num_frames).
+  /// Requires WriteInput for ALL frames first; the ring is read-only here, so
+  /// disjoint output ranges make concurrent calls race-free.
+  void ProcessRange(float* output, const int out_stride, const int begin, const int num_frames);
+
+  /// \brief Chunked phase 3: advance the ring write pointer after all chunks.
+  void AdvanceHistory(const int num_frames);
+
+  /// \brief Fill the ring history with a steady-state column (sample's col 0).
+  /// \param sample Planar sample; channel c at sample + c*sample_stride (col 0 used)
+  void FillHistory(const float* sample, const int sample_stride);
+
+private:
+  void RewindIfNeeded(const int num_frames);
+
+  int mInChannels = 0;
+  int mOutChannels = 0;
+  int mKernelSize = 0;
+  int mDilation = 1;
+  int mBaseDilation = 1;
+  int mDilationScale = 1;
+  bool mDoBias = false;
+
+  std::vector<float> mWeight; ///< [(k * out_ch + o) * in_ch + i]
+  std::vector<float> mBias;   ///< (out_ch) if do_bias
+
+  std::vector<float> mStorage; ///< Planar ring (in_ch x mStorageCols)
+  long mStorageCols = 0;
+  long mWritePos = 0;
+  long mMaxLookback = 0;
+  int mMaxBufferSize = 0;
 };
 
 /// \brief One residual TCN block
@@ -163,26 +288,29 @@ public:
   /// \brief Number of output channels of the block conv
   int channels_out() const;
 
-  /// \brief Process one block, updating the residual stream in place
-  /// \param stream Residual stream (channels x num_frames); updated in place
-  /// \param cond Conditioning signal (cond_channels x num_frames); raw input
+  /// \brief Process one block, updating the residual stream in place (planar)
+  /// \param stream Planar residual stream (channels x >= num_frames); channel c at stream + c*stream_stride
+  /// \param stream_stride Planar stride of stream
+  /// \param cond Conditioning signal (cond_channels=1, contiguous); channel 0 at cond
+  /// \param cond_stride Planar stride of cond (unused for a single channel)
   /// \param num_frames Number of frames
-  /// \param post_acc If non-null and head_accumulate: (channels x num_frames)
+  /// \param post_acc If non-null and head_accumulate: planar (channels x num_frames)
   ///        accumulator for the post-activation output (A2_LiteOnly head path)
-  void Process(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond, const int num_frames,
-               Eigen::MatrixXf* post_acc);
+  /// \param post_stride Planar stride of post_acc
+  void Process(float* stream, const int stream_stride, const float* cond, const int cond_stride,
+               const int num_frames, float* post_acc, const int post_stride);
 
   /// \brief Chunked processing (OpenMP): phase 1, write the stream into the
   /// block conv's ring buffer for all frames. Must be called before the
   /// ProcessChunk calls and before AdvanceHistory.
-  void WriteHistory(Eigen::MatrixXf& stream, const int num_frames);
+  void WriteHistory(float* stream, const int stream_stride, const int num_frames);
 
   /// \brief Chunked processing (OpenMP): phase 2, process output columns
   /// [begin, begin + num_frames) only. Requires WriteHistory for all frames
   /// first; concurrent calls over disjoint ranges are race-free (the conv
   /// ring is read-only here). Updates the stream columns in place.
-  void ProcessChunk(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond, const int begin, const int num_frames,
-                    Eigen::MatrixXf* post_acc);
+  void ProcessChunk(float* stream, const int stream_stride, const float* cond, const int cond_stride,
+                    const int begin, const int num_frames, float* post_acc, const int post_stride);
 
   /// \brief Chunked processing (OpenMP): phase 3, advance the block conv's
   /// ring write pointer after all ProcessChunk calls completed.
@@ -190,18 +318,21 @@ public:
 
   /// \brief Prewarm step: fill history with the steady-state column and
   /// advance one frame. Used by TCNKAN::prewarm.
-  void PrewarmStep(Eigen::MatrixXf& stream, const Eigen::MatrixXf& cond, Eigen::MatrixXf* post_acc);
+  void PrewarmStep(float* stream, const int stream_stride, const float* cond, const int cond_stride,
+                   float* post_acc, const int post_stride);
 
 private:
-  Conv1D conv;        ///< Causal dilated conv (C -> C, K taps, dilation d)
-  std::optional<Conv1x1> input_mixer; ///< Optional 1x1 bias-free projection of cond (C <- cond_C)
+  PlanarRingConv conv;               ///< Causal dilated conv (C -> C, K taps, dilation d)
+  std::optional<PlanarPointwise> input_mixer; ///< Optional 1x1 bias-free projection of cond (C <- cond_C)
   bool mUseNorm = false;
-  Eigen::VectorXf mBnScale;
-  Eigen::VectorXf mBnLoc;
+  std::vector<float> mBnScale;       ///< (channels) folded BN scale
+  std::vector<float> mBnLoc;         ///< (channels) folded BN offset
   KANSpline spline;
-  std::optional<Conv1x1> proj; ///< 1x1 mixing projection (C -> C, bias)
+  std::optional<PlanarPointwise> proj; ///< 1x1 mixing projection (C -> C, bias)
 
-  Eigen::MatrixXf mScratch; ///< (channels x maxBufferSize) conv/mixer scratch
+  std::vector<float> mScratch; ///< Planar conv/mixer scratch (channels x mScratchStride)
+  int mScratchStride = 0;
+  int mChannels = 0;           ///< Residual-stream width C
 };
 
 /// \brief TCNKAN model: input conv -> N residual blocks -> output conv * head_scale
@@ -248,18 +379,23 @@ public:
 
 protected:
   std::vector<TCNKANBlock> mBlocks;
-  Conv1x1 mInputConv;   ///< 1 -> C, 1x1
-  Conv1D mOutputConv;   ///< C -> 1, head_kernel_size taps, causal
+  PlanarPointwise mInputConv; ///< 1 -> C, 1x1 (planar)
+  PlanarRingConv mOutputConv; ///< C -> 1, head_kernel_size taps, causal (planar)
   double mHeadScale = 0.01;
   int mHeadKernelSize = 1;
   bool mHeadAccumulate = false;
+  int mChannels = 0;          ///< Residual-stream width C
 
-  Eigen::MatrixXf mStream;     ///< (C x maxBufferSize) residual stream scratch
-  Eigen::MatrixXf mHeadAcc;    ///< (C x maxBufferSize) head accumulator scratch
+  std::vector<float> mStream; ///< Planar residual stream (C x mStride)
+  std::vector<float> mHeadAcc; ///< Planar head accumulator (C x mStride)
+  std::vector<float> mHeadOut; ///< Planar head output (1 x mStride)
+  int mStride = 0;            ///< Planar stride (= maxBufferSize)
   int mPrewarmSamples = 0;
 
-  /// \brief Run the network on a conditioning matrix and write mono output
-  void _run(const Eigen::MatrixXf& cond, const int num_frames, NAM_SAMPLE* output);
+  /// \brief Run the network on a conditioning signal and write mono output
+  /// \param cond Conditioning signal (cond_channels=1, contiguous); channel 0 at cond
+  /// \param cond_stride Planar stride of cond (unused for a single channel)
+  void _run(const float* cond, const int cond_stride, const int num_frames, NAM_SAMPLE* output);
 };
 
 /// \brief Configuration for a TCNKAN model
